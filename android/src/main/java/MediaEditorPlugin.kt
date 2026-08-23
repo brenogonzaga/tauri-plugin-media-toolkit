@@ -1,4 +1,4 @@
-package io.affex.media_editor
+package com.media_editor
 
 import android.Manifest
 import android.app.Activity

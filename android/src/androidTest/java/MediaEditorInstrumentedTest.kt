@@ -1,4 +1,4 @@
-package io.affex.mediaeditor
+package com.mediaeditor
 
 import android.media.MediaPlayer
 import android.media.MediaMetadataRetriever
@@ -25,7 +25,7 @@ class MediaEditorInstrumentedTest {
     @Test
     fun packageName_isCorrect() {
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("io.affex.mediaeditor.test", appContext.packageName)
+        assertEquals("com.mediaeditor.test", appContext.packageName)
     }
     
     /**

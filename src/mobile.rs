@@ -16,7 +16,7 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
     api: PluginApi<R, C>,
 ) -> Result<MediaEditor<R>> {
     #[cfg(target_os = "android")]
-    let handle = api.register_android_plugin("io.affex.media_editor", "MediaEditorPlugin")?;
+    let handle = api.register_android_plugin("com.media_editor", "MediaEditorPlugin")?;
     #[cfg(target_os = "ios")]
     let handle = api.register_ios_plugin(init_plugin_media_editor)?;
     Ok(MediaEditor(handle))

@@ -1,4 +1,4 @@
-package io.affex.mediaeditor
+package com.mediaeditor
 
 import org.junit.Test
 import org.junit.Assert.*

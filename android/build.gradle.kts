@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "io.affex.media_editor"
+    namespace = "com.media_editor"
     compileSdk = 36
 
     defaultConfig {
