@@ -227,6 +227,10 @@ unlisten();
 | Android SDK | 24 (Android 7) |
 | iOS         | 14.0           |
 
+## Used By
+
+See [USED_BY.md](./USED_BY.md) for projects using this plugin in production.
+
 ## License
 
 MIT
