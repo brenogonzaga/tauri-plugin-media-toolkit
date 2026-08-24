@@ -1,8 +1,5 @@
-import {
-  invoke,
-  addPluginListener,
-  PluginListener,
-} from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // ============ Types ============
 
@@ -20,25 +17,30 @@ export type OutputFormat =
   | "wav"
   | "aac"
   | "m4a"
+  | "aiff"
+  | "caf"
   | "webm"
   | "ogg"
   | "flac";
 
 /**
- * Audio quality preset
- * - low: 64kbps - smallest file size
- * - medium: 128kbps - balanced quality/size
- * - high: 256kbps - high quality
- * - lossless: original quality (for WAV/FLAC)
+ * Audio quality preset. The bitrates below are what the plugin actually passes
+ * to the encoder.
+ * - low: 96 kbps - smallest file size
+ * - medium: 192 kbps - balanced quality/size (default)
+ * - high: 320 kbps - high quality
+ * - lossless: no bitrate is pinned; the encoder's own default is used
+ *   (meaningful for WAV/FLAC, and for AAC/Opus targets that prefer VBR)
  */
 export type AudioQuality = "low" | "medium" | "high" | "lossless";
 
 /**
- * Video quality preset
- * - low: 480p - smallest file size
- * - medium: 720p - balanced quality/size
- * - high: 1080p - high quality
- * - original: preserve original quality
+ * Video quality preset. On desktop these map to x264 CRF values (lower is
+ * better quality); resolution is never changed.
+ * - low: CRF 28, `fast` preset - smallest file size
+ * - medium: CRF 23, `medium` preset - balanced quality/size (default)
+ * - high: CRF 18, `slow` preset - high quality
+ * - original: copy the video stream without re-encoding
  */
 export type VideoQuality = "low" | "medium" | "high" | "original";
 
@@ -138,8 +140,12 @@ export interface ExtractAudioConfig {
 export interface PlayConfig {
   /** Path to media file */
   filePath: string;
+  /** Position to start playing from, in milliseconds. Defaults to 0. */
+  startMs?: number;
   /** Volume level (0.0 to 1.0) */
   volume?: number;
+  /** Repeat the file until `stop()` is called. Defaults to false. */
+  loopPlayback?: boolean;
 }
 
 /**
@@ -180,6 +186,8 @@ export interface PlaybackStatus {
   durationMs: number;
   /** Current volume level (0.0 to 1.0) */
   volume: number;
+  /** Path of the file currently loaded, if any */
+  filePath?: string;
 }
 
 /**
@@ -210,8 +218,21 @@ export interface ProgressEvent {
   operation: string;
   /** Progress percentage (0-100) */
   progress: number;
-  /** Estimated time remaining in milliseconds (optional) */
+  /**
+   * Estimated time remaining in milliseconds.
+   *
+   * Desktop derives this from ffmpeg's own throughput reading. The mobile
+   * encoders expose no comparable figure, so it is `undefined` there.
+   */
   estimatedTimeMs?: number;
+}
+
+/**
+ * Emitted when playback finishes on its own (not when you call `stop()`).
+ */
+export interface PlaybackEndedEvent {
+  /** The file that just finished playing, if it was still tracked. */
+  filePath?: string;
 }
 
 /**
@@ -227,47 +248,60 @@ export interface CleanupResult {
 }
 
 /**
- * Error types that can occur during media operations
+ * Machine-readable error codes. Every rejection from this plugin carries one,
+ * on every platform — match on `code`, never on `message`, which is free to
+ * change wording or be translated.
  */
-export type MediaEditorErrorType =
-  | "FileNotFound"
-  | "PermissionDenied"
-  | "InsufficientStorage"
-  | "UnsupportedCodec"
-  | "UnsupportedFormat"
-  | "InvalidTimeRange"
-  | "FFmpegError"
-  | "PlaybackError"
-  | "ExportFailed"
-  | "NoAudioTrack"
-  | "NoVideoTrack"
-  | "NoMediaLoaded"
-  | "Cancelled"
-  | "NotImplemented"
-  | "Unknown";
+export type MediaToolkitErrorCode =
+  | "FILE_NOT_FOUND"
+  | "PERMISSION_DENIED"
+  | "INSUFFICIENT_STORAGE"
+  | "UNSUPPORTED_CODEC"
+  | "INVALID_TIME_RANGE"
+  | "UNSUPPORTED_FORMAT"
+  | "FFMPEG_ERROR"
+  | "PLAYBACK_ERROR"
+  | "EXPORT_FAILED"
+  | "NO_AUDIO_TRACK"
+  | "NO_VIDEO_TRACK"
+  | "NO_MEDIA_LOADED"
+  | "CANCELLED"
+  | "NOT_IMPLEMENTED"
+  | "INVALID_PATH"
+  | "IO_ERROR"
+  | "PLUGIN_ERROR";
 
 /**
- * Parse error message to determine error type
- * @param error Error message from plugin
- * @returns MediaEditorErrorType
+ * The shape every rejected plugin call throws.
  */
-export function parseErrorType(error: string): MediaEditorErrorType {
-  const errorLower = error.toLowerCase();
-  if (errorLower.includes("file not found")) return "FileNotFound";
-  if (errorLower.includes("permission denied")) return "PermissionDenied";
-  if (errorLower.includes("insufficient storage")) return "InsufficientStorage";
-  if (errorLower.includes("unsupported codec")) return "UnsupportedCodec";
-  if (errorLower.includes("unsupported format")) return "UnsupportedFormat";
-  if (errorLower.includes("invalid time range")) return "InvalidTimeRange";
-  if (errorLower.includes("ffmpeg")) return "FFmpegError";
-  if (errorLower.includes("playback")) return "PlaybackError";
-  if (errorLower.includes("export failed")) return "ExportFailed";
-  if (errorLower.includes("no audio track")) return "NoAudioTrack";
-  if (errorLower.includes("no video track")) return "NoVideoTrack";
-  if (errorLower.includes("no media loaded")) return "NoMediaLoaded";
-  if (errorLower.includes("cancelled")) return "Cancelled";
-  if (errorLower.includes("not implemented")) return "NotImplemented";
-  return "Unknown";
+export interface MediaToolkitError {
+  code: MediaToolkitErrorCode;
+  message: string;
+}
+
+/**
+ * Type guard for errors thrown by this plugin.
+ *
+ * @example
+ * ```typescript
+ * try {
+ *   await extractAudio({ inputPath, outputPath, format: "mp3" });
+ * } catch (e) {
+ *   if (isMediaToolkitError(e) && e.code === "NO_AUDIO_TRACK") {
+ *     showMessage("This video has no soundtrack.");
+ *   } else {
+ *     throw e;
+ *   }
+ * }
+ * ```
+ */
+export function isMediaToolkitError(error: unknown): error is MediaToolkitError {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as MediaToolkitError).code === "string" &&
+    typeof (error as MediaToolkitError).message === "string"
+  );
 }
 
 // ============ Functions ============
@@ -280,7 +314,7 @@ export function parseErrorType(error: string): MediaEditorErrorType {
  *
  * @example
  * ```typescript
- * import { selectMediaFile } from "tauri-plugin-media-editor-api";
+ * import { selectMediaFile } from "tauri-plugin-media-toolkit-api";
  *
  * const result = await selectMediaFile();
  * console.log(`Selected: ${result.filePath}`);
@@ -300,7 +334,7 @@ export async function selectMediaFile(): Promise<FileSelectionResult> {
  *
  * @example
  * ```typescript
- * import { getMediaInfo } from "tauri-plugin-media-editor-api";
+ * import { getMediaInfo } from "tauri-plugin-media-toolkit-api";
  *
  * const info = await getMediaInfo("/path/to/video.mp4");
  * console.log(`Duration: ${info.durationMs}ms`);
@@ -321,7 +355,7 @@ export async function getMediaInfo(path: string): Promise<MediaInfo> {
  *
  * @example
  * ```typescript
- * import { trim } from "tauri-plugin-media-editor-api";
+ * import { trim } from "tauri-plugin-media-toolkit-api";
  *
  * // Trim video from 10s to 30s
  * const result = await trim({
@@ -347,7 +381,7 @@ export async function trim(config: TrimConfig): Promise<OperationResult> {
  *
  * @example
  * ```typescript
- * import { convert } from "tauri-plugin-media-editor-api";
+ * import { convert } from "tauri-plugin-media-toolkit-api";
  *
  * // Convert video to MP4
  * const result = await convert({
@@ -372,7 +406,7 @@ export async function convert(config: ConvertConfig): Promise<OperationResult> {
  *
  * @example
  * ```typescript
- * import { extractAudio } from "tauri-plugin-media-editor-api";
+ * import { extractAudio } from "tauri-plugin-media-toolkit-api";
  *
  * // Extract audio as MP3
  * const result = await extractAudio({
@@ -398,7 +432,7 @@ export async function extractAudio(
  *
  * @example
  * ```typescript
- * import { play } from "tauri-plugin-media-editor-api";
+ * import { play } from "tauri-plugin-media-toolkit-api";
  *
  * await play({
  *   filePath: "/path/to/audio.mp3",
@@ -417,7 +451,7 @@ export async function play(config: PlayConfig): Promise<void> {
  *
  * @example
  * ```typescript
- * import { pause } from "tauri-plugin-media-editor-api";
+ * import { pause } from "tauri-plugin-media-toolkit-api";
  *
  * await pause();
  * ```
@@ -431,7 +465,7 @@ export async function pause(): Promise<void> {
  *
  * @example
  * ```typescript
- * import { resume } from "tauri-plugin-media-editor-api";
+ * import { resume } from "tauri-plugin-media-toolkit-api";
  *
  * await resume();
  * ```
@@ -445,7 +479,7 @@ export async function resume(): Promise<void> {
  *
  * @example
  * ```typescript
- * import { stop } from "tauri-plugin-media-editor-api";
+ * import { stop } from "tauri-plugin-media-toolkit-api";
  *
  * await stop();
  * ```
@@ -461,7 +495,7 @@ export async function stop(): Promise<void> {
  *
  * @example
  * ```typescript
- * import { seek } from "tauri-plugin-media-editor-api";
+ * import { seek } from "tauri-plugin-media-toolkit-api";
  *
  * // Seek to 30 seconds
  * await seek({ positionMs: 30000 });
@@ -480,7 +514,7 @@ export async function seek(config: SeekConfig): Promise<void> {
  *
  * @example
  * ```typescript
- * import { getPlaybackStatus } from "tauri-plugin-media-editor-api";
+ * import { getPlaybackStatus } from "tauri-plugin-media-toolkit-api";
  *
  * const status = await getPlaybackStatus();
  * if (status.isPlaying) {
@@ -502,7 +536,7 @@ export async function getPlaybackStatus(): Promise<PlaybackStatus> {
  *
  * @example
  * ```typescript
- * import { setVolume } from "tauri-plugin-media-editor-api";
+ * import { setVolume } from "tauri-plugin-media-toolkit-api";
  *
  * await setVolume(0.5); // 50% volume
  * ```
@@ -520,7 +554,7 @@ export async function setVolume(volume: number): Promise<void> {
  *
  * @example
  * ```typescript
- * import { checkPermission } from "tauri-plugin-media-editor-api";
+ * import { checkPermission } from "tauri-plugin-media-toolkit-api";
  *
  * const permission = await checkPermission();
  * if (!permission.granted) {
@@ -546,7 +580,7 @@ export async function checkPermission(): Promise<PermissionResponse> {
  *
  * @example
  * ```typescript
- * import { requestPermission } from "tauri-plugin-media-editor-api";
+ * import { requestPermission } from "tauri-plugin-media-toolkit-api";
  *
  * const permission = await requestPermission();
  * if (permission.granted) {
@@ -568,7 +602,7 @@ export async function requestPermission(): Promise<PermissionResponse> {
  *
  * @example
  * ```typescript
- * import { cleanupCache } from "tauri-plugin-media-editor-api";
+ * import { cleanupCache } from "tauri-plugin-media-toolkit-api";
  *
  * const result = await cleanupCache();
  * console.log(`Freed ${result.bytesFreed} bytes from ${result.filesDeleted} files`);
@@ -579,30 +613,100 @@ export async function cleanupCache(): Promise<CleanupResult> {
 }
 
 /**
+ * Abort the trim, convert or extractAudio currently running.
+ *
+ * Desktop only: the iOS and Android encoders complete the export they were
+ * given, so this rejects with `NOT_IMPLEMENTED` there. The cancelled
+ * operation's own promise rejects with code `CANCELLED`, and its partial
+ * output file is deleted.
+ *
+ * @example
+ * ```typescript
+ * import { cancel, convert, isMediaToolkitError } from "tauri-plugin-media-toolkit-api";
+ *
+ * const running = convert({ inputPath, outputPath, format: "mp4" });
+ * abortButton.onclick = () => cancel();
+ *
+ * try {
+ *   await running;
+ * } catch (e) {
+ *   if (isMediaToolkitError(e) && e.code === "CANCELLED") return;
+ *   throw e;
+ * }
+ * ```
+ */
+export async function cancel(): Promise<void> {
+  return await invoke<void>("plugin:media-toolkit|cancel", {});
+}
+
+// Singleton promise: ensures register_listener is only invoked once per page load.
+// On mobile this sets up the native -> Rust -> JS event relay channel.
+// On desktop it is a no-op (desktop emits the event directly).
+let _relayRegistered: Promise<void> | null = null;
+function ensureRelayRegistered(): Promise<void> {
+  if (!_relayRegistered) {
+    _relayRegistered = invoke<void>("plugin:media-toolkit|register_listener").catch((e) => {
+      _relayRegistered = null; // allow retry on next call
+      throw e;
+    });
+  }
+  return _relayRegistered;
+}
+
+/**
  * Listen for progress updates during media operations.
  * Progress events are emitted during trim, convert, and extractAudio operations.
  *
  * @param handler - Function called with progress updates
- * @returns Promise with plugin listener that can be unlistened
+ * @returns Promise that resolves to an unlisten function
  *
  * @example
  * ```typescript
- * import { onProgress, trim } from "tauri-plugin-media-editor-api";
+ * import { onProgress, trim } from "tauri-plugin-media-toolkit-api";
  *
- * // Setup progress listener
- * const listener = await onProgress((event) => {
+ * const unlisten = await onProgress((event) => {
  *   console.log(`${event.operation}: ${event.progress}%`);
+ *   if (event.estimatedTimeMs !== undefined) {
+ *     console.log(`~${Math.round(event.estimatedTimeMs / 1000)}s remaining`);
+ *   }
  * });
  *
- * // Perform operation
  * await trim({ ... });
  *
- * // Cleanup listener when done
- * listener.unregister();
+ * unlisten();
  * ```
  */
 export async function onProgress(
   handler: (event: ProgressEvent) => void
-): Promise<PluginListener> {
-  return addPluginListener<ProgressEvent>("media-editor", "progress", handler);
+): Promise<UnlistenFn> {
+  await ensureRelayRegistered();
+  return listen<ProgressEvent>("media-toolkit://progress", (e) => handler(e.payload));
+}
+
+/**
+ * Listen for playback finishing on its own.
+ *
+ * Fires when the file plays through to the end — not when you call `stop()`.
+ * Without this you have to poll `getPlaybackStatus()` on a timer to notice.
+ *
+ * @param handler - Function called when playback ends
+ * @returns Promise that resolves to an unlisten function
+ *
+ * @example
+ * ```typescript
+ * import { onPlaybackEnded } from "tauri-plugin-media-toolkit-api";
+ *
+ * const unlisten = await onPlaybackEnded(({ filePath }) => {
+ *   console.log(`${filePath ?? "playback"} finished`);
+ * });
+ * ```
+ */
+export async function onPlaybackEnded(
+  handler: (event: PlaybackEndedEvent) => void
+): Promise<UnlistenFn> {
+  await ensureRelayRegistered();
+  return listen<PlaybackEndedEvent>(
+    "media-toolkit://playback-ended",
+    (e) => handler(e.payload)
+  );
 }

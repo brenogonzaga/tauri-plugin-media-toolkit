@@ -13,20 +13,26 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
-import app.tauri.annotation.TauriPlugin
-import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
+import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import app.tauri.plugin.Invoke
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 @InvokeArg
 class GetMediaInfoArgs {
@@ -65,7 +71,9 @@ class ExtractAudioConfig {
 @InvokeArg
 class PlayConfig {
     var filePath: String = ""
+    var startMs: Long? = null
     var volume: Float? = null
+    var loopPlayback: Boolean? = null
 }
 
 @InvokeArg
@@ -78,6 +86,16 @@ class SetVolumeArgs {
     var volume: Float = 1.0f
 }
 
+@InvokeArg
+class CleanupCacheArgs {
+    var maxAgeHours: Long = 24
+}
+
+@InvokeArg
+class SetupEventRelayArgs {
+    lateinit var channel: Channel
+}
+
 @TauriPlugin(
     permissions = [
         Permission(strings = [Manifest.permission.READ_EXTERNAL_STORAGE], alias = "storage"),
@@ -86,956 +104,755 @@ class SetVolumeArgs {
     ]
 )
 class MediaEditorPlugin(private val activity: Activity) : Plugin(activity) {
+
+    /**
+     * Every command body runs here.
+     *
+     * Tauri dispatches Android plugin commands onto the main thread
+     * (`run_on_android_context`), so muxing a file, copying a `content://` URI
+     * into the cache or preparing a `MediaPlayer` inline would block the UI —
+     * an ANR for anything larger than a short clip. A single-threaded executor
+     * also serialises the commands against each other, which is what keeps
+     * `stop()` from racing a `play()` that is still preparing.
+     */
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+
     private var mediaPlayer: MediaPlayer? = null
     private var currentVolume: Float = 1.0f
-    private var pendingPermissionInvoke: Invoke? = null
+    private var eventChannel: Channel? = null
+
+    /** Resolved cache paths for `content://` inputs, so a file is copied once. */
+    private val resolvedPaths = ConcurrentHashMap<String, String>()
 
     companion object {
         private const val TAG = "MediaEditorPlugin"
-        private const val PERMISSION_REQUEST_CODE = 2001
+        private const val BUFFER_SIZE = 1024 * 1024
     }
-    
+
     init {
-        Log.d(TAG, "============================================")
-        Log.d(TAG, "MediaEditorPlugin INIT")
-        Log.d(TAG, "  Package: ${activity.packageName}")
-        Log.d(TAG, "  Android SDK: ${Build.VERSION.SDK_INT}")
-        Log.d(TAG, "  Cache dir: ${activity.cacheDir.absolutePath}")
-        Log.d(TAG, "  Required permissions: ${getRequiredPermissions().joinToString()}")
-        Log.d(TAG, "============================================")
+        Log.d(TAG, "MediaEditorPlugin init (sdk=${Build.VERSION.SDK_INT}, cache=${activity.cacheDir})")
     }
-    
-    /**
-     * Check if media permissions are granted.
-     * On Android 13+ (API 33), requires READ_MEDIA_VIDEO and READ_MEDIA_AUDIO.
-     * On older versions, requires READ_EXTERNAL_STORAGE.
-     */
+
+    private inline fun onWorker(invoke: Invoke, crossinline body: () -> Unit) {
+        worker.execute {
+            try {
+                body()
+            } catch (e: OutOfMemoryError) {
+                Log.e(TAG, "out of memory", e)
+                invoke.reject("Ran out of memory processing this file", ErrorCodes.EXPORT_FAILED)
+            } catch (e: Exception) {
+                Log.e(TAG, "command failed", e)
+                invoke.reject(e.message ?: e.javaClass.simpleName, codeFor(e))
+            }
+        }
+    }
+
+    private fun codeFor(e: Exception): String = when {
+        e is java.io.FileNotFoundException -> ErrorCodes.FILE_NOT_FOUND
+        e is SecurityException -> ErrorCodes.PERMISSION_DENIED
+        e is IOException && e.message?.contains("ENOSPC", true) == true ->
+            ErrorCodes.INSUFFICIENT_STORAGE
+        e is IOException && e.message?.contains("No space left", true) == true ->
+            ErrorCodes.INSUFFICIENT_STORAGE
+        e is IOException -> ErrorCodes.IO_ERROR
+        e is IllegalArgumentException -> ErrorCodes.UNSUPPORTED_FORMAT
+        else -> ErrorCodes.EXPORT_FAILED
+    }
+
+    @Command
+    fun setupEventRelay(invoke: Invoke) {
+        val args = invoke.parseArgs(SetupEventRelayArgs::class.java)
+        eventChannel = args.channel
+        invoke.resolve()
+    }
+
+    private fun emitProgress(operation: String, progress: Int) {
+        val event = JSObject()
+        event.put("operation", operation)
+        event.put("progress", progress)
+        eventChannel?.send(event)
+    }
+
     @Command
     fun checkPermission(invoke: Invoke) {
-        Log.d(TAG, "checkPermission() CALLED")
         val granted = hasMediaPermissions()
-        val canRequest = !granted && canRequestMediaPermissions()
-        
-        Log.d(TAG, "  Permissions granted: $granted")
-        Log.d(TAG, "  Can request: $canRequest")
-        getRequiredPermissions().forEach { perm ->
-            val status = ContextCompat.checkSelfPermission(activity, perm)
-            Log.d(TAG, "    $perm: ${if (status == PackageManager.PERMISSION_GRANTED) "GRANTED" else "DENIED"}")
-        }
-        
-        val ret = JSObject()
-        ret.put("granted", granted)
-        ret.put("canRequest", canRequest)
-        invoke.resolve(ret)
+        invoke.resolve(permissionPayload(granted))
     }
-    
+
     /**
-     * Request media permissions from the user.
-     * Waits for the user to respond before resolving.
+     * Requests media permissions and resolves once the user has answered.
+     *
+     * This goes through Tauri's own alias-based permission flow. The previous
+     * implementation called `ActivityCompat.requestPermissions` directly and
+     * relied on a private `handlePermissionResult` that nothing ever invoked,
+     * so the promise never settled.
      */
     @Command
     fun requestPermission(invoke: Invoke) {
         if (hasMediaPermissions()) {
-            val ret = JSObject()
-            ret.put("granted", true)
-            ret.put("canRequest", false)
-            invoke.resolve(ret)
+            invoke.resolve(permissionPayload(true))
             return
         }
-        
-        // Store invoke to resolve after user responds
-        pendingPermissionInvoke = invoke
-        
-        val permissions = getRequiredPermissions()
-        ActivityCompat.requestPermissions(activity, permissions, PERMISSION_REQUEST_CODE)
-        // Don't resolve here - wait for onRequestPermissionsResult
-    }
-    
-    /**
-     * Handle permission request results.
-     * Uses Tauri's PermissionState system instead of deprecated onRequestPermissionsResult.
-     */
-    @Deprecated("Use PermissionState from Tauri instead")
-    private fun handlePermissionResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        
-        if (requestCode == PERMISSION_REQUEST_CODE) {
-            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-            
-            pendingPermissionInvoke?.let { invoke ->
-                val ret = JSObject()
-                ret.put("granted", granted)
-                ret.put("canRequest", !granted && canRequestMediaPermissions())
-                invoke.resolve(ret)
-                Log.i(TAG, "Permission request result: granted=$granted")
-            }
-            pendingPermissionInvoke = null
-        }
-    }
-    
-    /**
-     * Check if all required media permissions are granted.
-     */
-    private fun hasMediaPermissions(): Boolean {
-        return getRequiredPermissions().all {
-            ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-    
-    /**
-     * Check if we can request permissions (not permanently denied).
-     */
-    private fun canRequestMediaPermissions(): Boolean {
-        return getRequiredPermissions().any {
-            !ActivityCompat.shouldShowRequestPermissionRationale(activity, it) ||
-            ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED
-        }
-    }
-    
-    /**
-     * Get the required permissions based on Android version.
-     */
-    private fun getRequiredPermissions(): Array<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // Android 13+ (API 33)
-            arrayOf(
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            )
-        } else {
-            // Android 12 and below
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
+        val alias = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "video" else "storage"
+        requestPermissionForAlias(alias, invoke, "onPermissionResult")
     }
 
-    /**
-     * Select a media file - returns the file path directly (copied to cache)
-     * This is a better alternative to Tauri's dialog plugin for Android
-     */
+    @PermissionCallback
+    fun onPermissionResult(invoke: Invoke) {
+        invoke.resolve(permissionPayload(hasMediaPermissions()))
+    }
+
+    private fun permissionPayload(granted: Boolean): JSObject {
+        val ret = JSObject()
+        ret.put("granted", granted)
+        ret.put("canRequest", !granted && canRequestMediaPermissions())
+        return ret
+    }
+
+    private fun hasMediaPermissions(): Boolean = getRequiredPermissions().all {
+        ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun canRequestMediaPermissions(): Boolean = getRequiredPermissions().any {
+        ActivityCompat.shouldShowRequestPermissionRationale(activity, it)
+    }
+
+    private fun getRequiredPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+
     @Command
     fun selectMediaFile(invoke: Invoke) {
-        try {
-            Log.d(TAG, "selectMediaFile: Opening file picker")
-            
-            activity.runOnUiThread {
-                try {
-                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
-                            "video/*",
-                            "audio/*"
-                        ))
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    
-                    startActivityForResult(invoke, intent, "onFilePickerResult")
-                    Log.d(TAG, "selectMediaFile: File picker launched")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error opening file picker on UI thread", e)
-                    invoke.reject("Failed to open file picker: ${e.message}")
+        activity.runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "audio/*"))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
+                startActivityForResult(invoke, intent, "onFilePickerResult")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error opening file picker", e)
+                invoke.reject("Failed to open file picker: ${e.message}", ErrorCodes.EXPORT_FAILED)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error opening file picker", e)
-            invoke.reject("Failed to open file picker: ${e.message}")
         }
     }
 
     @ActivityCallback
     fun onFilePickerResult(invoke: Invoke, result: ActivityResult) {
-        Log.d(TAG, "onFilePickerResult: resultCode=${result.resultCode}, data=${result.data}")
-        
-        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
-            Log.d(TAG, "File selection cancelled or no data")
-            invoke.reject("File selection cancelled")
+        if (result.resultCode != Activity.RESULT_OK) {
+            invoke.reject("File selection cancelled", ErrorCodes.FILE_NOT_FOUND)
             return
         }
-
-        try {
-            val uri = result.data?.data
-            if (uri == null) {
-                Log.e(TAG, "No URI in result data")
-                invoke.reject("No file selected")
-                return
-            }
-
-            Log.d(TAG, "File selected: $uri")
-            
-            // Copy to cache and return the path
+        val uri = result.data?.data
+        if (uri == null) {
+            invoke.reject("No file selected", ErrorCodes.FILE_NOT_FOUND)
+            return
+        }
+        // Copying the picked file can take a while for large videos, so it does
+        // not belong on the thread delivering the activity result.
+        onWorker(invoke) {
             val filePath = resolveFilePath(uri.toString())
-            Log.d(TAG, "File resolved to: $filePath")
-            
-            val result = JSObject()
-            result.put("filePath", filePath)
-            result.put("success", true)
-            
-            invoke.resolve(result)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error processing selected file", e)
-            invoke.reject("Failed to process file: ${e.message}")
+            val payload = JSObject()
+            payload.put("success", true)
+            payload.put("filePath", filePath)
+            invoke.resolve(payload)
         }
     }
 
     /**
-     * Convert Content URI to file path by copying to cache
-     * This is the most reliable way to access files from content:// URIs
-     * because it doesn't depend on temporary permissions
+     * Turns a `content://` URI into a real path by copying it into the cache.
+     *
+     * The result is memoized per URI: `getMediaInfo` followed by `trim` used to
+     * copy the same multi-hundred-megabyte file twice.
      */
     private fun resolveFilePath(uriString: String): String {
-        // If already a file path, return it
-        if (!uriString.startsWith("content://")) {
-            return uriString
+        if (!uriString.startsWith("content://")) return uriString
+
+        resolvedPaths[uriString]?.let { cached ->
+            if (File(cached).exists()) return cached
+            resolvedPaths.remove(uriString)
         }
 
         val uri = Uri.parse(uriString)
-        Log.d(TAG, "Resolving Content URI: $uri")
+        val cacheFile = File(activity.cacheDir, OutputNaming.cacheName(uriString, getFileNameFromUri(uri)))
 
-        try {
-            // Get filename from URI
-            val fileName = getFileNameFromUri(uri) ?: "media_${System.currentTimeMillis()}"
-            val cacheFile = File(activity.cacheDir, fileName)
-            
-            // Copy file to cache directory
-            activity.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(cacheFile).use { output ->
-                    input.copyTo(output)
-                }
-            } ?: throw Exception("Could not open input stream for URI")
-            
-            Log.d(TAG, "File copied to cache: ${cacheFile.absolutePath} (${cacheFile.length()} bytes)")
-            return cacheFile.absolutePath
-            
-        } catch (e: Exception) {
-            Log.e(TAG, "Error resolving URI: ${e.message}", e)
-            throw Exception("Failed to access file: ${e.message}")
-        }
+        activity.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(cacheFile).use { output -> input.copyTo(output) }
+        } ?: throw IOException("Could not open input stream for $uriString")
+
+        resolvedPaths[uriString] = cacheFile.absolutePath
+        return cacheFile.absolutePath
     }
 
-    /**
-     * Get filename from Content URI
-     */
     private fun getFileNameFromUri(uri: Uri): String? {
         var fileName: String? = null
         activity.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex != -1) {
-                    fileName = cursor.getString(nameIndex)
-                }
+                if (nameIndex != -1) fileName = cursor.getString(nameIndex)
             }
         }
         return fileName
     }
 
+    private fun requireExistingInput(path: String): String {
+        val resolved = resolveFilePath(path)
+        if (!File(resolved).exists()) {
+            throw java.io.FileNotFoundException("Input file not found: $path")
+        }
+        return resolved
+    }
+
+
     @Command
-    fun getMediaInfo(invoke: Invoke) {
+    fun getMediaInfo(invoke: Invoke) = onWorker(invoke) {
         val args = invoke.parseArgs(GetMediaInfoArgs::class.java)
-        val originalPath = args.filePath
+        val filePath = requireExistingInput(args.filePath)
+        val file = File(filePath)
 
-        Log.i(TAG, "============================================")
-        Log.i(TAG, "getMediaInfo() CALLED")
-        Log.d(TAG, "  Original path: $originalPath")
-
+        val retriever = MediaMetadataRetriever()
+        val extractor = MediaExtractor()
         try {
-            // Resolve to file path (copies content:// URIs to cache)
-            val filePath = resolveFilePath(originalPath)
-            Log.d(TAG, "  Resolved path: $filePath")
-            
-            val file = File(filePath)
-            
-            if (!file.exists()) {
-                Log.e(TAG, "  File not found: $filePath")
-                invoke.reject("File not found: $filePath")
-                return
-            }
-            
-            Log.d(TAG, "  File exists: true, size: ${file.length()} bytes")
-            
-            val retriever = MediaMetadataRetriever()
             retriever.setDataSource(filePath)
-            Log.d(TAG, "  MediaMetadataRetriever initialized")
+            extractor.setDataSource(filePath)
 
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
-            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
-            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-            val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull()
-            val mimeType = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) ?: "unknown"
+            val durationMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val mimeType = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) ?: "unknown"
 
-            var frameRate: Double? = null
-            if (hasVideo) {
-                val frameRateStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
-                frameRate = frameRateStr?.toDoubleOrNull()
-            }
-
-            var sampleRate: Int? = null
-            var channels: Int? = null
+            var hasAudio = false
+            var hasVideo = false
             var audioCodec: String? = null
             var videoCodec: String? = null
-
-            val extractor = MediaExtractor()
-            extractor.setDataSource(filePath)
+            var sampleRate: Int? = null
+            var channels: Int? = null
+            // Read per-track, not from the container: METADATA_KEY_BITRATE is the
+            // whole-file figure, so reporting it as both the audio and the video
+            // bitrate was wrong for every file that has both.
+            var audioBitrate: Int? = null
+            var videoBitrate: Int? = null
+            var width: Int? = null
+            var height: Int? = null
+            var frameRate: Double? = null
 
             for (i in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
 
                 if (mime.startsWith("audio/")) {
+                    hasAudio = true
                     audioCodec = mime.removePrefix("audio/")
                     sampleRate = format.getIntegerOrNull(MediaFormat.KEY_SAMPLE_RATE)
                     channels = format.getIntegerOrNull(MediaFormat.KEY_CHANNEL_COUNT)
+                    audioBitrate = format.getIntegerOrNull(MediaFormat.KEY_BIT_RATE)
                 } else if (mime.startsWith("video/")) {
+                    hasVideo = true
                     videoCodec = mime.removePrefix("video/")
+                    width = format.getIntegerOrNull(MediaFormat.KEY_WIDTH)
+                    height = format.getIntegerOrNull(MediaFormat.KEY_HEIGHT)
+                    videoBitrate = format.getIntegerOrNull(MediaFormat.KEY_BIT_RATE)
+                    // KEY_FRAME_RATE is what every encoder sets; the old
+                    // METADATA_KEY_CAPTURE_FRAMERATE is only present on
+                    // slow-motion captures, so it was null for normal video.
+                    frameRate = format.getIntegerOrNull(MediaFormat.KEY_FRAME_RATE)?.toDouble()
+                        ?: format.getFloatOrNull(MediaFormat.KEY_FRAME_RATE)?.toDouble()
                 }
             }
-            extractor.release()
-            retriever.release()
 
-            val mediaType = when {
-                hasVideo -> "video"
-                hasAudio -> "audio"
-                else -> "unknown"
-            }
-
-            val fileSize = file.length()
-            val format = file.extension.ifEmpty { 
-                mimeType.split("/").lastOrNull() ?: "unknown"
+            if (width == null || height == null) {
+                width = width ?: retriever
+                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                height = height ?: retriever
+                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
             }
 
             val result = JSObject()
-            result.put("path", originalPath)
-            result.put("mediaType", mediaType)
+            result.put("path", filePath)
+            result.put("mediaType", if (hasVideo) "video" else if (hasAudio) "audio" else "unknown")
             result.put("durationMs", durationMs)
-            result.put("fileSize", fileSize)
-            result.put("format", format)
+            result.put("fileSize", file.length())
+            result.put("format", file.extension.ifEmpty { mimeType.substringAfterLast('/') })
             result.put("hasAudio", hasAudio)
             result.put("hasVideo", hasVideo)
             audioCodec?.let { result.put("audioCodec", it) }
             videoCodec?.let { result.put("videoCodec", it) }
             sampleRate?.let { result.put("sampleRate", it) }
             channels?.let { result.put("channels", it) }
-            bitrate?.let { result.put("audioBitrate", it) }
+            audioBitrate?.let { result.put("audioBitrate", it) }
             width?.let { result.put("width", it) }
             height?.let { result.put("height", it) }
             frameRate?.let { result.put("frameRate", it) }
-            bitrate?.let { result.put("videoBitrate", it) }
+            videoBitrate?.let { result.put("videoBitrate", it) }
 
             invoke.resolve(result)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error getting media info", e)
-            invoke.reject("Failed to get media info: ${e.message}")
+        } finally {
+            runCatching { extractor.release() }
+            runCatching { retriever.release() }
         }
     }
 
-    @Command
-    fun trim(invoke: Invoke) {
-        val config = invoke.parseArgs(TrimConfig::class.java)
+    /**
+     * One remux pass, shared by trim / convert / extractAudio.
+     *
+     * Every resource is released in `finally` and a failed run deletes its
+     * partial output, so a crash mid-write cannot leave a truncated file that a
+     * later `getMediaInfo` would happily report as valid.
+     */
+    private fun remux(
+        inputPath: String,
+        outputPath: String,
+        muxerFormat: Int,
+        operation: String,
+        startUs: Long,
+        endUs: Long,
+        totalDurationUs: Long,
+        audioOnly: Boolean
+    ): Long {
+        val outputFile = File(outputPath)
+        outputFile.parentFile?.mkdirs()
 
-        Log.i(TAG, "============================================")
-        Log.i(TAG, "trim() CALLED")
-        Log.d(TAG, "  Input: ${config.inputPath}")
-        Log.d(TAG, "  Output: ${config.outputPath}")
-        Log.d(TAG, "  Range: ${config.startMs}ms - ${config.endMs}ms")
-        Log.d(TAG, "  Format: ${config.format ?: "auto"}")
-        Log.d(TAG, "  preserveQuality: ${config.preserveQuality}")
+        var extractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
 
         try {
-            
-            // Validate time ranges
-            if (config.startMs < 0) {
-                invoke.reject("Invalid start time: cannot be negative")
-                return
-            }
-            if (config.endMs < 0) {
-                invoke.reject("Invalid end time: cannot be negative")
-                return
-            }
-            if (config.startMs >= config.endMs) {
-                invoke.reject("Invalid time range: start time must be less than end time")
-                return
-            }
-            
-            // Resolve content:// URI to file path (copies to cache if needed)
-            val inputPath = resolveFilePath(config.inputPath)
-            Log.d(TAG, "Resolved input path: $inputPath")
-            
-            val inputFile = File(inputPath)
-            if (!inputFile.exists()) {
-                invoke.reject("Input file not found: $inputPath")
-                return
-            }
-            
-            // Validate end time against file duration
-            val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(inputPath)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            retriever.release()
-            
-            if (config.endMs > durationMs) {
-                invoke.reject("Invalid end time: ${"%.2f".format(config.endMs / 1000.0)}s exceeds file duration of ${"%.2f".format(durationMs / 1000.0)}s")
-                return
-            }
-
-            val outputFormat = config.format ?: inputFile.extension
-            val outputPath = if (config.outputPath.endsWith(".$outputFormat")) {
-                config.outputPath
-            } else {
-                "${config.outputPath}.$outputFormat"
-            }
-            val outputFile = File(outputPath)
-
-            outputFile.parentFile?.mkdirs()
-
-            val extractor = MediaExtractor()
+            extractor = MediaExtractor()
             extractor.setDataSource(inputPath)
+            muxer = MediaMuxer(outputPath, muxerFormat)
 
-            val muxerFormat = when (outputFormat.lowercase()) {
-                "mp4", "m4a", "aac" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-                "webm" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
-                "3gp" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP
-                else -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-            }
-
-            val muxer = MediaMuxer(outputPath, muxerFormat)
-            
-            val trackIndexMap = mutableMapOf<Int, Int>()
-            var hasVideoTrack = false
-            var hasAudioTrack = false
+            val trackMap = LinkedHashMap<Int, Int>()
+            var sawAudio = false
+            var sawVideo = false
 
             for (i in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                val isAudio = mime.startsWith("audio/")
+                val isVideo = mime.startsWith("video/")
+                if (!isAudio && !isVideo) continue
+                if (audioOnly && isVideo) continue
 
-                if (mime.startsWith("audio/")) {
-                    hasAudioTrack = true
-                    val newTrackIndex = muxer.addTrack(format)
-                    trackIndexMap[i] = newTrackIndex
-                } else if (mime.startsWith("video/")) {
-                    hasVideoTrack = true
-                    val newTrackIndex = muxer.addTrack(format)
-                    trackIndexMap[i] = newTrackIndex
+                sawAudio = sawAudio || isAudio
+                sawVideo = sawVideo || isVideo
+
+                if (!ContainerSupport.accepts(muxerFormat, mime)) {
+                    throw UnsupportedCodecException(
+                        "'$mime' cannot be stored in the requested container without " +
+                            "re-encoding, which this platform's muxer cannot do"
+                    )
                 }
+                trackMap[i] = muxer.addTrack(format)
             }
 
-            if (trackIndexMap.isEmpty()) {
-                extractor.release()
-                muxer.release()
-                invoke.reject("No valid tracks found in input file")
-                return
+            if (trackMap.isEmpty()) {
+                throw if (audioOnly && !sawAudio) {
+                    NoAudioTrackException("No audio track found in input file")
+                } else {
+                    IllegalArgumentException("No usable tracks found in input file")
+                }
             }
 
             muxer.start()
 
-            val bufferSize = 1024 * 1024 // 1MB buffer
-            val buffer = ByteBuffer.allocate(bufferSize)
+            // Every track has to be rebased by the *same* origin. Rebasing each
+            // one by its own sync point desynchronised audio from video by the
+            // gap between them — up to a full GOP — because a video track seeks
+            // back to its keyframe while an audio track lands on the exact
+            // requested start.
+            var baseUs = startUs
+            if (startUs > 0) {
+                for (sourceTrack in trackMap.keys) {
+                    extractor.selectTrack(sourceTrack)
+                    // PREVIOUS_SYNC, not CLOSEST_SYNC: the closest sync frame may
+                    // sit after the requested start, and dropping the keyframe the
+                    // rest of the GOP depends on made the output begin on a
+                    // P-frame — black or blocky until the next keyframe.
+                    extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    val sync = extractor.sampleTime
+                    if (sync >= 0) baseUs = minOf(baseUs, sync)
+                    extractor.unselectTrack(sourceTrack)
+                }
+            }
+
+            // The span the output actually covers, which is what progress is a
+            // fraction of. Using `endUs - baseUs` when endUs is 0 (convert and
+            // extractAudio pass no end bound) collapsed the denominator to 1, so
+            // progress reported 100% from the first sample onwards.
+            val spanUs = (if (endUs > 0) endUs else totalDurationUs) - baseUs
+            val effectiveSpanUs = spanUs.coerceAtLeast(1L)
+
+            var buffer = ByteBuffer.allocate(BUFFER_SIZE)
             val bufferInfo = android.media.MediaCodec.BufferInfo()
+            var lastProgress = -1
+            var writtenUs = 0L
+            var trackIndex = 0
+            val trackCount = trackMap.size
 
-            val startTimeUs = config.startMs * 1000
-            val endTimeUs = config.endMs * 1000
-            val totalDurationUs = endTimeUs - startTimeUs
-
-            for ((extractorTrackIndex, muxerTrackIndex) in trackIndexMap) {
-                extractor.selectTrack(extractorTrackIndex)
-                extractor.seekTo(startTimeUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-
-                var lastProgressEmitted = -1
+            for ((sourceTrack, targetTrack) in trackMap) {
+                extractor.selectTrack(sourceTrack)
+                extractor.seekTo(baseUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
                 while (true) {
+                    // readSampleData throws if the buffer cannot hold the sample,
+                    // and a 4K keyframe comfortably exceeds a fixed 1 MB. Growing
+                    // to the size the extractor reports keeps large video working.
+                    val required = extractor.sampleSize
+                    if (required < 0) break
+                    if (required > buffer.capacity()) {
+                        buffer = ByteBuffer.allocate(required.toInt())
+                    }
+
                     buffer.clear()
                     val sampleSize = extractor.readSampleData(buffer, 0)
-                    
                     if (sampleSize < 0) break
 
                     val sampleTimeUs = extractor.sampleTime
-                    if (sampleTimeUs > endTimeUs) break
-
-                    if (sampleTimeUs >= startTimeUs) {
-                        bufferInfo.offset = 0
-                        bufferInfo.size = sampleSize
-                        bufferInfo.presentationTimeUs = sampleTimeUs - startTimeUs
-                        bufferInfo.flags = extractor.sampleFlags
-
-                        muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
-                        
-                        // Emit progress event
-                        if (totalDurationUs > 0) {
-                            val progress = ((sampleTimeUs - startTimeUs) * 100 / totalDurationUs).toInt()
-                            if (progress != lastProgressEmitted && progress <= 100) {
-                                lastProgressEmitted = progress
-                                val progressEvent = JSObject()
-                                progressEvent.put("operation", "trim")
-                                progressEvent.put("progress", progress)
-                                trigger("progress", progressEvent)
-                            }
-                        }
-                    }
-
-                    if (!extractor.advance()) break
-                }
-
-                extractor.unselectTrack(extractorTrackIndex)
-            }
-
-            muxer.stop()
-            muxer.release()
-            extractor.release()
-
-            val result = JSObject()
-            result.put("success", true)
-            result.put("outputPath", outputPath)
-            result.put("durationMs", config.endMs - config.startMs)
-            result.put("fileSize", outputFile.length())
-
-            invoke.resolve(result)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error trimming media", e)
-            invoke.reject("Failed to trim: ${e.message}")
-        }
-    }
-
-    @Command
-    fun convert(invoke: Invoke) {
-        val config = invoke.parseArgs(ConvertConfig::class.java)
-
-        Log.i(TAG, "============================================")
-        Log.i(TAG, "convert() CALLED")
-        Log.d(TAG, "  Input: ${config.inputPath}")
-        Log.d(TAG, "  Output: ${config.outputPath}")
-        Log.d(TAG, "  Format: ${config.format}")
-        Log.d(TAG, "  Audio quality: ${config.audioQuality}")
-        Log.d(TAG, "  Video quality: ${config.videoQuality}")
-
-        try {
-            
-            // Resolve content:// URI to file path (copies to cache if needed)
-            val inputPath = resolveFilePath(config.inputPath)
-            Log.d(TAG, "Resolved input path: $inputPath")
-            
-            val inputFile = File(inputPath)
-            if (!inputFile.exists()) {
-                invoke.reject("Input file not found: $inputPath")
-                return
-            }
-
-            val outputPath = if (config.outputPath.endsWith(".${config.format}")) {
-                config.outputPath
-            } else {
-                "${config.outputPath}.${config.format}"
-            }
-            val outputFile = File(outputPath)
-            outputFile.parentFile?.mkdirs()
-
-            val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(inputPath)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            retriever.release()
-
-            val extractor = MediaExtractor()
-            extractor.setDataSource(inputPath)
-
-            val muxerFormat = when (config.format.lowercase()) {
-                "mp4", "m4a", "aac" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-                "webm" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
-                "3gp" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP
-                else -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-            }
-
-            val muxer = MediaMuxer(outputPath, muxerFormat)
-            val trackIndexMap = mutableMapOf<Int, Int>()
-
-            for (i in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-
-                if (mime.startsWith("audio/") || mime.startsWith("video/")) {
-                    val newTrackIndex = muxer.addTrack(format)
-                    trackIndexMap[i] = newTrackIndex
-                }
-            }
-
-            muxer.start()
-
-            val bufferSize = 1024 * 1024
-            val buffer = ByteBuffer.allocate(bufferSize)
-            val bufferInfo = android.media.MediaCodec.BufferInfo()
-            val totalDurationUs = durationMs * 1000
-
-            for ((extractorTrackIndex, muxerTrackIndex) in trackIndexMap) {
-                extractor.selectTrack(extractorTrackIndex)
-                extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-
-                var lastProgressEmitted = -1
-
-                while (true) {
-                    buffer.clear()
-                    val sampleSize = extractor.readSampleData(buffer, 0)
-                    if (sampleSize < 0) break
+                    if (endUs > 0 && sampleTimeUs > endUs) break
 
                     bufferInfo.offset = 0
                     bufferInfo.size = sampleSize
-                    bufferInfo.presentationTimeUs = extractor.sampleTime
+                    bufferInfo.presentationTimeUs = (sampleTimeUs - baseUs).coerceAtLeast(0L)
                     bufferInfo.flags = extractor.sampleFlags
 
-                    muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
+                    muxer.writeSampleData(targetTrack, buffer, bufferInfo)
+                    writtenUs = maxOf(writtenUs, bufferInfo.presentationTimeUs)
 
-                    // Emit progress event
-                    if (totalDurationUs > 0) {
-                        val progress = (extractor.sampleTime * 100 / totalDurationUs).toInt()
-                        if (progress != lastProgressEmitted && progress <= 100) {
-                            lastProgressEmitted = progress
-                            val progressEvent = JSObject()
-                            progressEvent.put("operation", "convert")
-                            progressEvent.put("progress", progress)
-                            trigger("progress", progressEvent)
-                        }
+                    // Tracks are copied one after another, so a per-track
+                    // percentage ran 0->100 once per track and the caller's
+                    // progress bar visibly went backwards.
+                    val progress = Progress.overall(
+                        trackIndex = trackIndex,
+                        trackCount = trackCount,
+                        trackPercent = Progress.percent(sampleTimeUs, baseUs, effectiveSpanUs)
+                    )
+                    if (progress != lastProgress) {
+                        lastProgress = progress
+                        emitProgress(operation, progress)
                     }
 
                     if (!extractor.advance()) break
                 }
 
-                extractor.unselectTrack(extractorTrackIndex)
+                extractor.unselectTrack(sourceTrack)
+                trackIndex++
             }
+
+            // The last sample sits one frame short of the nominal duration, so
+            // a timestamp-derived percentage tops out at 99 and the caller's
+            // progress bar never fills. Finishing means 100.
+            if (lastProgress != 100) emitProgress(operation, 100)
 
             muxer.stop()
-            muxer.release()
-            extractor.release()
-
-            val result = JSObject()
-            result.put("success", true)
-            result.put("outputPath", outputPath)
-            result.put("durationMs", durationMs)
-            result.put("fileSize", outputFile.length())
-
-            invoke.resolve(result)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error converting media", e)
-            invoke.reject("Failed to convert: ${e.message}")
+            return writtenUs / 1000
+        } catch (e: Throwable) {
+            outputFile.delete()
+            throw e
+        } finally {
+            // release() copes with a muxer that was never stopped, and the
+            // error path has already deleted the partial file.
+            runCatching { muxer?.release() }
+            runCatching { extractor?.release() }
         }
     }
 
-    @Command
-    fun extractAudio(invoke: Invoke) {
-        val config = invoke.parseArgs(ExtractAudioConfig::class.java)
-
-        Log.i(TAG, "============================================")
-        Log.i(TAG, "extractAudio() CALLED")
-        Log.d(TAG, "  Input: ${config.inputPath}")
-        Log.d(TAG, "  Output: ${config.outputPath}")
-        Log.d(TAG, "  Format: ${config.format}")
-        Log.d(TAG, "  Audio quality: ${config.audioQuality}")
-
-        try {
-            
-            // Resolve content:// URI to file path (copies to cache if needed)
-            val inputPath = resolveFilePath(config.inputPath)
-            Log.d(TAG, "Resolved input path: $inputPath")
-            
-            val inputFile = File(inputPath)
-            if (!inputFile.exists()) {
-                invoke.reject("Input file not found: $inputPath")
-                return
-            }
-
-            val outputPath = if (config.outputPath.endsWith(".${config.format}")) {
-                config.outputPath
-            } else {
-                "${config.outputPath}.${config.format}"
-            }
-            val outputFile = File(outputPath)
-            outputFile.parentFile?.mkdirs()
-
-            val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(inputPath)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            retriever.release()
-
-            val extractor = MediaExtractor()
-            extractor.setDataSource(inputPath)
-
-            var audioTrackIndex = -1
-            var audioFormat: MediaFormat? = null
-
-            for (i in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    audioFormat = format
-                    break
-                }
-            }
-
-            if (audioTrackIndex == -1 || audioFormat == null) {
-                extractor.release()
-                invoke.reject("No audio track found in input file")
-                return
-            }
-
-            val muxerFormat = when (config.format.lowercase()) {
-                "mp4", "m4a", "aac" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-                "webm", "ogg" -> MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
-                else -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-            }
-
-            val muxer = MediaMuxer(outputPath, muxerFormat)
-            val muxerTrackIndex = muxer.addTrack(audioFormat)
-
-            muxer.start()
-            extractor.selectTrack(audioTrackIndex)
-            extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-
-            val bufferSize = 1024 * 1024
-            val buffer = ByteBuffer.allocate(bufferSize)
-            val bufferInfo = android.media.MediaCodec.BufferInfo()
-            val totalDurationUs = durationMs * 1000
-            var lastProgressEmitted = -1
-
-            while (true) {
-                buffer.clear()
-                val sampleSize = extractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-
-                bufferInfo.offset = 0
-                bufferInfo.size = sampleSize
-                bufferInfo.presentationTimeUs = extractor.sampleTime
-                bufferInfo.flags = extractor.sampleFlags
-
-                muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
-
-                // Emit progress event
-                if (totalDurationUs > 0) {
-                    val progress = (extractor.sampleTime * 100 / totalDurationUs).toInt()
-                    if (progress != lastProgressEmitted && progress <= 100) {
-                        lastProgressEmitted = progress
-                        val progressEvent = JSObject()
-                        progressEvent.put("operation", "extractAudio")
-                        progressEvent.put("progress", progress)
-                        trigger("progress", progressEvent)
-                    }
-                }
-
-                if (!extractor.advance()) break
-            }
-
-            muxer.stop()
-            muxer.release()
-            extractor.release()
-
-            val result = JSObject()
-            result.put("success", true)
-            result.put("outputPath", outputPath)
-            result.put("durationMs", durationMs)
-            result.put("fileSize", outputFile.length())
-
-            invoke.resolve(result)
+    /** Container duration in milliseconds, or 0 when it cannot be read. */
+    private fun readDurationMs(path: String): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
         } catch (e: Exception) {
-            Log.e(TAG, "Error extracting audio", e)
-            invoke.reject("Failed to extract audio: ${e.message}")
+            0L
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
-    @Command
-    fun play(invoke: Invoke) {
-        Log.i(TAG, "play() CALLED")
-        try {
-            val args = invoke.parseArgs(PlayConfig::class.java)
-            Log.d(TAG, "  File: ${args.filePath}")
-            Log.d(TAG, "  Volume: ${args.volume ?: currentVolume}")
-            
-            // Resolve content:// URI to file path (copies to cache if needed)
-            val filePath = resolveFilePath(args.filePath)
-            Log.d(TAG, "  Resolved path: $filePath")
-            
-            val file = File(filePath)
-            if (!file.exists()) {
-                Log.e(TAG, "  File not found: $filePath")
-                invoke.reject("File not found: $filePath")
-                return
-            }
-            
-            mediaPlayer = MediaPlayer()
-            mediaPlayer?.setDataSource(filePath)
-            Log.d(TAG, "  MediaPlayer data source set")
+    private class UnsupportedCodecException(message: String) : Exception(message)
+    private class NoAudioTrackException(message: String) : Exception(message)
+    private class UnsupportedFormatException(message: String) : Exception(message)
 
-            mediaPlayer?.prepare()
-            Log.d(TAG, "  MediaPlayer prepared")
-            
-            val volume = args.volume ?: currentVolume
-            currentVolume = volume
-            mediaPlayer?.setVolume(volume, volume)
-            
-            mediaPlayer?.start()
-            Log.i(TAG, "  Playback started")
-
-            invoke.resolve()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error playing media: ${e.message}", e)
-            invoke.reject("Failed to play: ${e.message}")
-        }
-    }
-
-    @Command
-    fun pause(invoke: Invoke) {
-        Log.i(TAG, "pause() CALLED")
-        try {
-            mediaPlayer?.pause()
-            Log.d(TAG, "  MediaPlayer paused")
-            invoke.resolve()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to pause: ${e.message}", e)
-            invoke.reject("Failed to pause: ${e.message}")
-        }
-    }
-
-    @Command
-    fun resume(invoke: Invoke) {
-        Log.i(TAG, "resume() CALLED")
-        try {
-            mediaPlayer?.start()
-            Log.d(TAG, "  MediaPlayer resumed")
-            invoke.resolve()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to resume: ${e.message}", e)
-            invoke.reject("Failed to resume: ${e.message}")
-        }
-    }
-
-    @Command
-    fun stop(invoke: Invoke) {
-        Log.i(TAG, "stop() CALLED")
-        try {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
-            mediaPlayer = null
-            Log.d(TAG, "  MediaPlayer stopped and released")
-            invoke.resolve()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to stop: ${e.message}", e)
-            invoke.reject("Failed to stop: ${e.message}")
-        }
-    }
-
-    @Command
-    fun seek(invoke: Invoke) {
-        val config = invoke.parseArgs(SeekConfig::class.java)
-        Log.i(TAG, "seek() CALLED - position: ${config.positionMs}ms")
-
-        try {
-            mediaPlayer?.seekTo(config.positionMs.toInt())
-            Log.d(TAG, "  Seeked to ${config.positionMs}ms")
-            invoke.resolve()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to seek: ${e.message}", e)
-            invoke.reject("Failed to seek: ${e.message}")
-        }
-    }
-
-    @Command
-    fun getPlaybackStatus(invoke: Invoke) {
-        Log.d(TAG, "getPlaybackStatus() CALLED")
-        try {
-            val player = mediaPlayer
-            
-            val result = JSObject()
-            if (player != null) {
-                val isPlaying = try { player.isPlaying } catch (e: Exception) { false }
-                val currentPos = player.currentPosition
-                val duration = player.duration
-                result.put("isPlaying", isPlaying)
-                result.put("isPaused", !isPlaying && currentPos > 0)
-                result.put("currentPositionMs", currentPos)
-                result.put("durationMs", duration)
-                result.put("volume", currentVolume)
-                Log.d(TAG, "  Playing: $isPlaying, Position: ${currentPos}ms / ${duration}ms")
-            } else {
-                result.put("isPlaying", false)
-                result.put("isPaused", false)
-                result.put("currentPositionMs", 0)
-                result.put("durationMs", 0)
-                result.put("volume", currentVolume)
-                Log.d(TAG, "  No active player")
-            }
-
-            invoke.resolve(result)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to get playback status: ${e.message}", e)
-            invoke.reject("Failed to get playback status: ${e.message}")
-        }
-    }
-
-    @Command
-    fun setVolume(invoke: Invoke) {
-        val args = invoke.parseArgs(SetVolumeArgs::class.java)
-        Log.i(TAG, "setVolume() CALLED - volume: ${args.volume}")
-
-        try {
-            currentVolume = args.volume.coerceIn(0f, 1f)
-            mediaPlayer?.setVolume(currentVolume, currentVolume)
-            Log.d(TAG, "  Volume set to $currentVolume")
-            invoke.resolve()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to set volume: ${e.message}", e)
-            invoke.reject("Failed to set volume: ${e.message}")
-        }
-    }
-    
     /**
-     * Clean up old cached media files.
-     * Removes files older than maxAgeMs (default 24 hours).
+     * Resolves the requested output format to a muxer, rejecting the ones the
+     * platform simply cannot write.
+     */
+    private fun requireMuxerFormat(format: String): Int =
+        ContainerSupport.muxerFormat(format)
+            ?: throw UnsupportedFormatException(
+                "Android cannot write '$format'. It has no encoder for it, so the " +
+                    "plugin would have to emit a mislabelled file. Supported here: " +
+                    ContainerSupport.SUPPORTED_EXTENSIONS.joinToString(", ") +
+                    ". Convert on the desktop side, or pick m4a/mp4."
+            )
+
+    private fun rejectTyped(invoke: Invoke, e: Exception): Boolean = when (e) {
+        is UnsupportedFormatException -> {
+            invoke.reject(e.message, ErrorCodes.UNSUPPORTED_FORMAT); true
+        }
+        is UnsupportedCodecException -> {
+            invoke.reject(e.message, ErrorCodes.UNSUPPORTED_CODEC); true
+        }
+        is NoAudioTrackException -> {
+            invoke.reject(e.message, ErrorCodes.NO_AUDIO_TRACK); true
+        }
+        else -> false
+    }
+
+    private inline fun editing(invoke: Invoke, crossinline body: () -> Unit) = onWorker(invoke) {
+        try {
+            body()
+        } catch (e: Exception) {
+            if (!rejectTyped(invoke, e)) throw e
+        }
+    }
+
+    @Command
+    fun trim(invoke: Invoke) = editing(invoke) {
+        val config = invoke.parseArgs(TrimConfig::class.java)
+        val inputPath = requireExistingInput(config.inputPath)
+
+        val durationMs = readDurationMs(inputPath)
+
+        TimeRange.reject(config.startMs, config.endMs, durationMs)?.let {
+            invoke.reject(it, ErrorCodes.INVALID_TIME_RANGE)
+            return@editing
+        }
+
+        val format = config.format ?: File(inputPath).extension
+        val muxerFormat = requireMuxerFormat(format)
+        val outputPath = OutputNaming.withExtension(config.outputPath, format)
+
+        remux(
+            inputPath = inputPath,
+            outputPath = outputPath,
+            muxerFormat = muxerFormat,
+            operation = "trim",
+            startUs = config.startMs * 1000,
+            endUs = config.endMs * 1000,
+            totalDurationUs = durationMs * 1000,
+            audioOnly = false
+        )
+
+        invoke.resolve(operationResult(outputPath, config.endMs - config.startMs))
+    }
+
+    /**
+     * Rewrites the container.
+     *
+     * `MediaMuxer` cannot re-encode, so this only succeeds when the source
+     * codecs already fit the requested container. Anything else is rejected
+     * rather than written out mislabelled — a `.mp3` that is really an MPEG-4
+     * stream opens in nothing.
      */
     @Command
-    fun cleanupCache(invoke: Invoke) {
-        Log.i(TAG, "cleanupCache() CALLED")
+    fun convert(invoke: Invoke) = editing(invoke) {
+        val config = invoke.parseArgs(ConvertConfig::class.java)
+        val inputPath = requireExistingInput(config.inputPath)
+        val muxerFormat = requireMuxerFormat(config.format)
+        val outputPath = OutputNaming.withExtension(config.outputPath, config.format)
+
+        val audioOnly = config.format.lowercase() == "m4a"
+        val sourceDurationMs = readDurationMs(inputPath)
+        val durationMs = remux(
+            inputPath = inputPath,
+            outputPath = outputPath,
+            muxerFormat = muxerFormat,
+            operation = "convert",
+            startUs = 0,
+            endUs = 0,
+            totalDurationUs = sourceDurationMs * 1000,
+            audioOnly = audioOnly
+        )
+
+        invoke.resolve(operationResult(outputPath, durationMs))
+    }
+
+    @Command
+    fun extractAudio(invoke: Invoke) = editing(invoke) {
+        val config = invoke.parseArgs(ExtractAudioConfig::class.java)
+        val inputPath = requireExistingInput(config.inputPath)
+        val muxerFormat = requireMuxerFormat(config.format)
+        val outputPath = OutputNaming.withExtension(config.outputPath, config.format)
+
+        val sourceDurationMs = readDurationMs(inputPath)
+        val durationMs = remux(
+            inputPath = inputPath,
+            outputPath = outputPath,
+            muxerFormat = muxerFormat,
+            operation = "extractAudio",
+            startUs = 0,
+            endUs = 0,
+            totalDurationUs = sourceDurationMs * 1000,
+            audioOnly = true
+        )
+
+        invoke.resolve(operationResult(outputPath, durationMs))
+    }
+
+    private fun operationResult(outputPath: String, durationMs: Long): JSObject {
+        val result = JSObject()
+        result.put("success", true)
+        result.put("outputPath", outputPath)
+        result.put("durationMs", durationMs)
+        result.put("fileSize", File(outputPath).length())
+        return result
+    }
+
+
+    @Command
+    fun play(invoke: Invoke) = onWorker(invoke) {
+        val args = invoke.parseArgs(PlayConfig::class.java)
+        val filePath = requireExistingInput(args.filePath)
+
+        // Releasing the previous player is what stops two files from playing at
+        // once with only the newer one reachable by pause/stop.
+        releasePlayer()
+
+        val player = MediaPlayer()
         try {
-            val maxAgeMs = 24 * 60 * 60 * 1000L // 24 hours
-            val now = System.currentTimeMillis()
-            var cleanedCount = 0
-            var cleanedSize = 0L
-            
-            val files = activity.cacheDir.listFiles()
-            Log.d(TAG, "  Cache dir: ${activity.cacheDir.absolutePath}")
-            Log.d(TAG, "  Total files in cache: ${files?.size ?: 0}")
-            
-            files?.forEach { file ->
-                val age = now - file.lastModified()
-                if (file.isFile && age > maxAgeMs) {
-                    val size = file.length()
-                    Log.d(TAG, "  Deleting: ${file.name} (age: ${age / 1000 / 60}min, size: $size bytes)")
-                    if (file.delete()) {
-                        cleanedCount++
-                        cleanedSize += size
-                    }
+            player.setDataSource(filePath)
+            player.prepare()
+            val volume = (args.volume ?: currentVolume).coerceIn(0f, 1f)
+            currentVolume = volume
+            player.setVolume(volume, volume)
+            player.isLooping = args.loopPlayback == true
+            args.startMs?.let { player.seekTo(it.coerceAtLeast(0L).toInt()) }
+            player.start()
+        } catch (e: Exception) {
+            runCatching { player.release() }
+            throw e
+        }
+        mediaPlayer = player
+        invoke.resolve()
+    }
+
+    @Command
+    fun pause(invoke: Invoke) = onWorker(invoke) {
+        val player = mediaPlayer
+        if (player == null) {
+            invoke.reject("Nothing is playing", ErrorCodes.NO_MEDIA_LOADED)
+            return@onWorker
+        }
+        player.pause()
+        invoke.resolve()
+    }
+
+    @Command
+    fun resume(invoke: Invoke) = onWorker(invoke) {
+        val player = mediaPlayer
+        if (player == null) {
+            invoke.reject("Nothing is playing", ErrorCodes.NO_MEDIA_LOADED)
+            return@onWorker
+        }
+        player.start()
+        invoke.resolve()
+    }
+
+    @Command
+    fun stop(invoke: Invoke) = onWorker(invoke) {
+        releasePlayer()
+        invoke.resolve()
+    }
+
+    @Command
+    fun seek(invoke: Invoke) = onWorker(invoke) {
+        val config = invoke.parseArgs(SeekConfig::class.java)
+        val player = mediaPlayer
+        if (player == null) {
+            invoke.reject("Nothing is playing", ErrorCodes.NO_MEDIA_LOADED)
+            return@onWorker
+        }
+        player.seekTo(config.positionMs.coerceAtLeast(0L).toInt())
+        invoke.resolve()
+    }
+
+    @Command
+    fun getPlaybackStatus(invoke: Invoke) = onWorker(invoke) {
+        val player = mediaPlayer
+        val result = JSObject()
+        if (player == null) {
+            result.put("isPlaying", false)
+            result.put("isPaused", false)
+            result.put("currentPositionMs", 0)
+            result.put("durationMs", 0)
+            result.put("volume", currentVolume)
+        } else {
+            val isPlaying = runCatching { player.isPlaying }.getOrDefault(false)
+            val position = runCatching { player.currentPosition }.getOrDefault(0).coerceAtLeast(0)
+            // MediaPlayer reports -1 for streams of unknown length; the Rust
+            // model's `durationMs` is unsigned, so a negative would fail to
+            // deserialize and turn a working call into an error.
+            val duration = runCatching { player.duration }.getOrDefault(0).coerceAtLeast(0)
+            result.put("isPlaying", isPlaying)
+            result.put("isPaused", !isPlaying && position > 0)
+            result.put("currentPositionMs", position)
+            result.put("durationMs", duration)
+            result.put("volume", currentVolume)
+        }
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun setVolume(invoke: Invoke) = onWorker(invoke) {
+        val args = invoke.parseArgs(SetVolumeArgs::class.java)
+        currentVolume = args.volume.coerceIn(0f, 1f)
+        mediaPlayer?.setVolume(currentVolume, currentVolume)
+        invoke.resolve()
+    }
+
+    private fun releasePlayer() {
+        mediaPlayer?.let { player ->
+            runCatching { if (player.isPlaying) player.stop() }
+            runCatching { player.release() }
+        }
+        mediaPlayer = null
+    }
+
+    @Command
+    fun cleanupCache(invoke: Invoke) = onWorker(invoke) {
+        val args = invoke.parseArgs(CleanupCacheArgs::class.java)
+        val maxAgeMs = args.maxAgeHours.coerceAtLeast(0L) * 60 * 60 * 1000L
+        val now = System.currentTimeMillis()
+        var filesDeleted = 0
+        var bytesFreed = 0L
+
+        activity.cacheDir.listFiles()?.forEach { file ->
+            if (file.isFile && now - file.lastModified() > maxAgeMs) {
+                val size = file.length()
+                if (file.delete()) {
+                    filesDeleted++
+                    bytesFreed += size
+                    resolvedPaths.entries.removeAll { it.value == file.absolutePath }
                 }
             }
-            
-            val ret = JSObject()
-            ret.put("cleanedFiles", cleanedCount)
-            ret.put("cleanedBytes", cleanedSize)
-            invoke.resolve(ret)
-            
-            Log.i(TAG, "  Cache cleanup: removed $cleanedCount files ($cleanedSize bytes)")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to cleanup cache: ${e.message}", e)
-            invoke.reject("Failed to cleanup cache: ${e.message}")
         }
+
+        // These key names are the `CleanupResult` contract in src/models.rs.
+        // They used to be `cleanedFiles`/`cleanedBytes`, which failed to
+        // deserialize and turned every successful cleanup into an error.
+        val ret = JSObject()
+        ret.put("success", true)
+        ret.put("filesDeleted", filesDeleted)
+        ret.put("bytesFreed", bytesFreed)
+        invoke.resolve(ret)
     }
 
-    override fun onDestroy() {
-        Log.d(TAG, "onDestroy() CALLED")
-        mediaPlayer?.release()
-        mediaPlayer = null
-        pendingPermissionInvoke = null
-        Log.d(TAG, "  MediaPlayer released")
-        super.onDestroy()
+    override fun onDestroy(activity: AppCompatActivity) {
+        releasePlayer()
+        worker.shutdownNow()
+        super.onDestroy(activity)
     }
 }
 
-// Helper extension function for MediaFormat
-private fun MediaFormat.getIntegerOrNull(key: String): Int? {
-    return try {
-        getInteger(key)
-    } catch (e: Exception) {
-        null
-    }
-}
+private fun MediaFormat.getIntegerOrNull(key: String): Int? =
+    if (containsKey(key)) runCatching { getInteger(key) }.getOrNull() else null
+
+private fun MediaFormat.getFloatOrNull(key: String): Float? =
+    if (containsKey(key)) runCatching { getFloat(key) }.getOrNull() else null

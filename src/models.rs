@@ -1,5 +1,29 @@
 use serde::{Deserialize, Serialize};
 
+/// Plugin configuration, read from `plugins.media-toolkit` in `tauri.conf.json`.
+///
+/// ```json
+/// { "plugins": { "media-toolkit": {
+///     "writeScope": ["$APPDATA", "$TEMP"],
+///     "cacheMaxAgeHours": 6
+/// } } }
+/// ```
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    /// Directories the plugin may write output files into.
+    ///
+    /// Absent or empty means unrestricted, which is the default so existing
+    /// callers keep working. Setting it confines every `trim`/`convert`/
+    /// `extractAudio` output to the listed roots.
+    #[serde(default)]
+    pub write_scope: Vec<std::path::PathBuf>,
+    /// Age in hours after which `cleanupCache()` deletes a cached file.
+    /// Defaults to 24.
+    #[serde(default)]
+    pub cache_max_age_hours: Option<u64>,
+}
+
 /// Media type
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -182,24 +206,21 @@ pub struct OperationResult {
     pub warning: Option<String>,
 }
 
-/// Playback state
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum PlaybackState {
-    Idle,
-    Playing,
-    Paused,
-    Stopped,
-}
-
-/// Playback status
+/// Playback status.
+///
+/// Shape matches what the iOS/Android native plugins already send over the
+/// mobile bridge (`isPlaying`/`isPaused`/`currentPositionMs`) — desktop must
+/// mirror it exactly, since `mobile.rs` deserializes the native JSON straight
+/// into this struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackStatus {
-    /// Current state
-    pub state: PlaybackState,
+    /// Whether media is currently playing
+    pub is_playing: bool,
+    /// Whether playback is paused
+    pub is_paused: bool,
     /// Current position in milliseconds
-    pub position_ms: u64,
+    pub current_position_ms: u64,
     /// Total duration in milliseconds
     pub duration_ms: u64,
     /// Current volume (0.0 to 1.0)
@@ -249,6 +270,29 @@ pub struct PermissionResponse {
     pub granted: bool,
     /// Whether permission can be requested (not permanently denied)
     pub can_request: bool,
+}
+
+/// Progress update emitted during trim/convert/extractAudio.
+/// Mirrors the payload the iOS/Android plugins send over the relay channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressEvent {
+    /// Operation type: "trim", "convert", "extractAudio"
+    pub operation: String,
+    /// Progress percentage (0-100)
+    pub progress: u32,
+    /// Estimated time remaining in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_time_ms: Option<u64>,
+}
+
+/// Emitted when playback finishes on its own, so the frontend does not have to
+/// poll `getPlaybackStatus()` on a timer to notice the track is over.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackEndedEvent {
+    /// The file that just finished playing, if it was still tracked.
+    pub file_path: Option<String>,
 }
 
 /// Cache cleanup result
@@ -329,14 +373,106 @@ mod tests {
     }
 
     #[test]
-    fn test_playback_state_serialization() {
-        assert_eq!(
-            serde_json::to_string(&PlaybackState::Playing).unwrap(),
-            "\"playing\""
+    fn test_cleanup_result_matches_mobile_shape() {
+        let json = r#"{
+            "success": true,
+            "filesDeleted": 3,
+            "bytesFreed": 4096
+        }"#;
+
+        let result: CleanupResult = serde_json::from_str(json).unwrap();
+        assert!(result.success);
+        assert_eq!(result.files_deleted, 3);
+        assert_eq!(result.bytes_freed, 4096);
+    }
+
+    #[test]
+    fn test_operation_result_matches_mobile_shape() {
+        let json = r#"{
+            "success": true,
+            "outputPath": "/tmp/out.m4a",
+            "durationMs": 20000,
+            "fileSize": 512000,
+            "warning": "converted to m4a"
+        }"#;
+
+        let result: OperationResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.output_path, "/tmp/out.m4a");
+        assert_eq!(result.duration_ms, 20000);
+        assert_eq!(result.warning.as_deref(), Some("converted to m4a"));
+    }
+
+    #[test]
+    fn test_operation_result_warning_is_optional() {
+        let json = r#"{
+            "success": true,
+            "outputPath": "/tmp/out.mp4",
+            "durationMs": 1,
+            "fileSize": 2
+        }"#;
+
+        let result: OperationResult = serde_json::from_str(json).unwrap();
+        assert!(result.warning.is_none());
+    }
+
+    #[test]
+    fn test_file_selection_result_matches_mobile_shape() {
+        let json = r#"{ "success": true, "filePath": "/data/cache/clip.mp4" }"#;
+        let result: FileSelectionResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.file_path, "/data/cache/clip.mp4");
+    }
+
+    #[test]
+    fn test_permission_response_matches_mobile_shape() {
+        let json = r#"{ "granted": false, "canRequest": true }"#;
+        let response: PermissionResponse = serde_json::from_str(json).unwrap();
+        assert!(!response.granted);
+        assert!(response.can_request);
+    }
+
+    #[test]
+    fn test_progress_event_matches_mobile_shape() {
+        // Mobile sends no ETA; the field has to stay optional or the relay
+        // channel drops every native progress event.
+        let json = r#"{ "operation": "trim", "progress": 42 }"#;
+        let event: ProgressEvent = serde_json::from_str(json).unwrap();
+        assert_eq!(event.progress, 42);
+        assert!(event.estimated_time_ms.is_none());
+
+        let serialized = serde_json::to_value(&event).unwrap();
+        assert!(
+            serialized.get("estimatedTimeMs").is_none(),
+            "absent ETA must not serialize as null"
         );
-        assert_eq!(
-            serde_json::to_string(&PlaybackState::Paused).unwrap(),
-            "\"paused\""
-        );
+    }
+
+    #[test]
+    fn test_play_config_accepts_every_documented_field() {
+        let json = r#"{
+            "filePath": "/tmp/a.mp3",
+            "startMs": 5000,
+            "volume": 0.5,
+            "loopPlayback": true
+        }"#;
+
+        let config: PlayConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.start_ms, Some(5000));
+        assert!(config.loop_playback);
+    }
+
+    #[test]
+    fn test_playback_status_matches_mobile_shape() {
+        let json = r#"{
+            "isPlaying": true,
+            "isPaused": false,
+            "currentPositionMs": 1500,
+            "durationMs": 60000,
+            "volume": 0.8
+        }"#;
+
+        let status: PlaybackStatus = serde_json::from_str(json).unwrap();
+        assert!(status.is_playing);
+        assert_eq!(status.current_position_ms, 1500);
+        assert!(status.file_path.is_none());
     }
 }

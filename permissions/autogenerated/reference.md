@@ -9,6 +9,7 @@ Default permissions for the Media Toolkit plugin - allows all media operations (
 - `allow-trim`
 - `allow-convert`
 - `allow-extract-audio`
+- `allow-cancel`
 - `allow-play`
 - `allow-pause`
 - `allow-resume`
@@ -19,6 +20,7 @@ Default permissions for the Media Toolkit plugin - allows all media operations (
 - `allow-check-permission`
 - `allow-request-permission`
 - `allow-cleanup-cache`
+- `allow-register-listener`
 
 ## Permission Table
 
@@ -28,6 +30,32 @@ Default permissions for the Media Toolkit plugin - allows all media operations (
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`media-toolkit:allow-cancel`
+
+</td>
+<td>
+
+Enables the cancel command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`media-toolkit:deny-cancel`
+
+</td>
+<td>
+
+Denies the cancel command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -233,6 +261,32 @@ Enables the play command without any pre-configured scope.
 <td>
 
 Denies the play command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`media-toolkit:allow-register-listener`
+
+</td>
+<td>
+
+Enables the register_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`media-toolkit:deny-register-listener`
+
+</td>
+<td>
+
+Denies the register_listener command without any pre-configured scope.
 
 </td>
 </tr>

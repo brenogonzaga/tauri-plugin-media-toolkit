@@ -1,10 +1,12 @@
 import AVFoundation
+import AVKit
+import MediaToolkitCore
+import MobileCoreServices
 import SwiftRs
 import Tauri
 import UIKit
-import WebKit
 import UniformTypeIdentifiers
-import MobileCoreServices
+import WebKit
 
 // MARK: - Argument Classes
 
@@ -40,7 +42,9 @@ class ExtractAudioConfig: Decodable {
 
 class PlayConfig: Decodable {
     let filePath: String
+    let startMs: Int64?
     let volume: Float?
+    let loopPlayback: Bool?
 }
 
 class SeekConfig: Decodable {
@@ -51,1127 +55,776 @@ class SetVolumeArgs: Decodable {
     let volume: Float
 }
 
+class CleanupCacheArgs: Decodable {
+    let maxAgeHours: Int64?
+}
+
+class SetupEventRelayArgs: Decodable {
+    let channel: Channel
+}
+
 // MARK: - Plugin Implementation
 
 class MediaEditorPlugin: Plugin, UIDocumentPickerDelegate {
     private var audioPlayer: AVAudioPlayer?
     private var videoPlayer: AVPlayer?
+    private var videoController: AVPlayerViewController?
+    private var videoLooper: NSObjectProtocol?
     private var currentVolume: Float = 1.0
     private var isUsingVideoPlayer: Bool = false
     private var filePickerCompletion: ((URL?) -> Void)?
-    
+    private var eventChannel: Channel?
+
+    /// Guards the player fields, which are touched from the IPC queue, the main
+    /// queue (playback UI) and export completion handlers.
+    private let stateLock = NSRecursiveLock()
+
+    private struct ProgressRelayPayload: Encodable {
+        let operation: String
+        let progress: Int
+    }
+
     override init() {
         super.init()
-        NSLog("[MediaEditor] ============================================")
-        NSLog("[MediaEditor] PLUGIN INIT")
-        NSLog("[MediaEditor]   iOS Version: \(UIDevice.current.systemVersion)")
-        NSLog("[MediaEditor]   Device: \(UIDevice.current.model)")
-        NSLog("[MediaEditor] ============================================")
+        NSLog("[MediaToolkit] plugin init (iOS \(UIDevice.current.systemVersion))")
     }
-    
-    @objc public func getMediaInfo(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] ============================================")
-        NSLog("[MediaEditor] getMediaInfo() CALLED")
-        
-        let args = try invoke.parseArgs(GetMediaInfoArgs.self)
-        
-        NSLog("[MediaEditor]   FilePath: \(args.filePath)")
-        
-        let url = URL(fileURLWithPath: args.filePath)
-        
-        guard FileManager.default.fileExists(atPath: args.filePath) else {
-            NSLog("[MediaEditor] Error: File not found: \(args.filePath)")
-            invoke.reject("File not found: \(args.filePath)")
-            return
-        }
-        
-        let asset = AVAsset(url: url)
-        
-        let fileAttributes = try FileManager.default.attributesOfItem(atPath: args.filePath)
-        let fileSize = fileAttributes[.size] as? Int64 ?? 0
-        
-        let duration = CMTimeGetSeconds(asset.duration)
-        // Validate duration before converting to Int64 to prevent crash with NaN/Infinity
-        let durationMs: Int64
-        if duration.isNaN || duration.isInfinite {
-            durationMs = 0
-        } else {
-            durationMs = Int64(duration * 1000)
-        }
-        
-        var mediaType = "unknown"
-        var hasAudio = false
-        var hasVideo = false
-        var audioCodec: String?
-        var videoCodec: String?
-        var sampleRate: Int?
-        var channels: Int?
-        var audioBitrate: Int?
-        var width: Int?
-        var height: Int?
-        var frameRate: Double?
-        var videoBitrate: Int?
-        
-        let audioTracks = asset.tracks(withMediaType: .audio)
-        if !audioTracks.isEmpty {
-            hasAudio = true
-            mediaType = "audio"
-            
-            if let audioTrack = audioTracks.first {
-                if let formatDescriptions = audioTrack.formatDescriptions as? [CMFormatDescription],
-                   let formatDesc = formatDescriptions.first {
-                    let audioStreamBasicDescription = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)?.pointee
-                    sampleRate = Int(audioStreamBasicDescription?.mSampleRate ?? 0)
-                    channels = Int(audioStreamBasicDescription?.mChannelsPerFrame ?? 0)
-                    
-                    let fourCC = CMFormatDescriptionGetMediaSubType(formatDesc)
-                    audioCodec = fourCCToString(fourCC)
-                }
-                
-                audioBitrate = Int(audioTrack.estimatedDataRate)
-            }
-        }
-        
-        let videoTracks = asset.tracks(withMediaType: .video)
-        if !videoTracks.isEmpty {
-            hasVideo = true
-            mediaType = "video"
-            
-            if let videoTrack = videoTracks.first {
-                let size = videoTrack.naturalSize
-                width = Int(size.width)
-                height = Int(size.height)
-                frameRate = Double(videoTrack.nominalFrameRate)
-                videoBitrate = Int(videoTrack.estimatedDataRate)
-                
-                if let formatDescriptions = videoTrack.formatDescriptions as? [CMFormatDescription],
-                   let formatDesc = formatDescriptions.first {
-                    let fourCC = CMFormatDescriptionGetMediaSubType(formatDesc)
-                    videoCodec = fourCCToString(fourCC)
-                }
-            }
-        }
-        
-        let format = url.pathExtension.lowercased()
-        
-        var result: [String: Any] = [
-            "path": args.filePath,
-            "mediaType": mediaType,
-            "durationMs": durationMs,
-            "fileSize": fileSize,
-            "format": format,
-            "hasAudio": hasAudio,
-            "hasVideo": hasVideo
-        ]
-        
-        if let audioCodec = audioCodec { result["audioCodec"] = audioCodec }
-        if let videoCodec = videoCodec { result["videoCodec"] = videoCodec }
-        if let sampleRate = sampleRate { result["sampleRate"] = sampleRate }
-        if let channels = channels { result["channels"] = channels }
-        if let audioBitrate = audioBitrate { result["audioBitrate"] = audioBitrate }
-        if let width = width { result["width"] = width }
-        if let height = height { result["height"] = height }
-        if let frameRate = frameRate { result["frameRate"] = frameRate }
-        if let videoBitrate = videoBitrate { result["videoBitrate"] = videoBitrate }
-        
-        NSLog("[MediaEditor] Media info: type=\(mediaType), duration=\(durationMs)ms, size=\(fileSize) bytes")
-        
-        invoke.resolve(result)
-    }
-    
-    @objc public func trim(_ invoke: Invoke) throws {
-        let config = try invoke.parseArgs(TrimConfig.self)
-        
-        NSLog("[MediaEditor] Trim: input=\(config.inputPath), output=\(config.outputPath), start=\(config.startMs)ms, end=\(config.endMs)ms")
-        
-        // Validate time ranges first
-        guard config.startMs >= 0 else {
-            invoke.reject("Invalid start time: cannot be negative")
-            return
-        }
-        guard config.endMs >= 0 else {
-            invoke.reject("Invalid end time: cannot be negative")
-            return
-        }
-        guard config.startMs < config.endMs else {
-            invoke.reject("Invalid time range: start time must be less than end time")
-            return
-        }
-        
-        let inputUrl = URL(fileURLWithPath: config.inputPath)
-        
-        guard FileManager.default.fileExists(atPath: config.inputPath) else {
-            NSLog("[MediaEditor] Error: Input file not found: \(config.inputPath)")
-            invoke.reject("Input file not found: \(config.inputPath)")
-            return
-        }
-        
-        let outputFormat = config.format ?? inputUrl.pathExtension
-        
-        // iOS converts MP3/AAC to M4A, so adjust format
-        let actualFormat: String
-        if outputFormat.lowercased() == "mp3" || outputFormat.lowercased() == "aac" {
-            actualFormat = "m4a"
-            NSLog("[MediaEditor] Format \(outputFormat) not supported for export, converting to m4a")
-        } else {
-            actualFormat = outputFormat
-        }
-        
-        var outputPath = config.outputPath
-        
-        NSLog("[MediaEditor] Output format: \(outputFormat) -> actual: \(actualFormat)")
-        NSLog("[MediaEditor] Output path before: \(outputPath)")
-        
-        // Remove file:// scheme if present
-        if outputPath.hasPrefix("file://") {
-            outputPath = String(outputPath.dropFirst(7)) // Remove "file://"
-            NSLog("[MediaEditor] Removed file:// scheme: \(outputPath)")
-        }
-        
-        // Decode URI components (spaces, special chars)
-        if let decodedPath = outputPath.removingPercentEncoding {
-            outputPath = decodedPath
-            NSLog("[MediaEditor] Decoded URI: \(outputPath)")
-        }
-        
-        // Remove existing extension and add correct one
-        let url = URL(fileURLWithPath: outputPath)
-        let pathWithoutExt = url.deletingPathExtension().path
-        outputPath = "\(pathWithoutExt).\(actualFormat)"
-        NSLog("[MediaEditor] Output path with extension: \(outputPath)")
-        
-        // Ensure absolute path for iOS
-        if !outputPath.hasPrefix("/") {
-            let tempDir = FileManager.default.temporaryDirectory.path
-            outputPath = "\(tempDir)/\(outputPath)"
-            NSLog("[MediaEditor] Converted to absolute path: \(outputPath)")
-        }
-        
-        let outputUrl = URL(fileURLWithPath: outputPath)
-        
-        let directory = outputUrl.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        
-        try? FileManager.default.removeItem(at: outputUrl)
-        
-        let asset = AVAsset(url: inputUrl)
-        
-        // Validate time range
-        let assetDuration = CMTimeGetSeconds(asset.duration)
-        NSLog("[MediaEditor] Asset duration: \(assetDuration) seconds")
-        
-        guard !assetDuration.isNaN && !assetDuration.isInfinite && assetDuration > 0 else {
-            NSLog("[MediaEditor] Error: Invalid duration - isNaN: \(assetDuration.isNaN), isInfinite: \(assetDuration.isInfinite)")
-            invoke.reject("Invalid or corrupted media file: cannot determine duration")
-            return
-        }
-        
-        // Validate end time against file duration
-        let endTimeSeconds = Double(config.endMs) / 1000.0
-        if endTimeSeconds > assetDuration {
-            invoke.reject("Invalid end time: \(String(format: "%.2f", endTimeSeconds))s exceeds file duration of \(String(format: "%.2f", assetDuration))s")
-            return
-        }
-        
-        let startTime = CMTime(value: config.startMs, timescale: 1000)
-        let endTime = CMTime(value: config.endMs, timescale: 1000)
-        let timeRange = CMTimeRange(start: startTime, end: endTime)
-        
-        // Validate time range
-        guard CMTimeCompare(startTime, endTime) < 0 else {
-            invoke.reject("Invalid time range: start time must be before end time")
-            return
-        }
-        
-        guard let fileType = getAVFileType(for: actualFormat) else {
-            invoke.reject("Unsupported output format: \(actualFormat). iOS supports: mp4, m4v, m4a, mov, wav, aiff, caf")
-            return
-        }
-        
-        // Use appropriate preset based on format
-        let preset: String
-        let audioFormats = ["m4a", "wav", "aiff", "caf"]
-        if audioFormats.contains(actualFormat.lowercased()) {
-            preset = AVAssetExportPresetAppleM4A
-        } else {
-            preset = AVAssetExportPresetPassthrough
-        }
-        
-        NSLog("[MediaEditor] Creating export session with preset: \(preset)")
-        NSLog("[MediaEditor] File type: \(fileType.rawValue)")
-        
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: preset) else {
-            NSLog("[MediaEditor] Error: Failed to create export session for format: \(actualFormat)")
-            invoke.reject("Failed to create export session for format: \(actualFormat)")
-            return
-        }
-        
-        exportSession.outputURL = outputUrl
-        exportSession.outputFileType = fileType
-        exportSession.timeRange = timeRange
-        
-        NSLog("[MediaEditor] Starting export to: \(outputPath)")
-        
-        // Capture output path for completion handler
-        let finalOutputPath = outputPath
-        let expectedDuration = config.endMs - config.startMs
-        
-        // Setup progress monitoring timer
-        var progressTimer: Timer?
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
-            let progress = exportSession.progress * 100
-            NSLog("[MediaEditor] Trim progress: \(progress)%")
-            self?.trigger("progress", data: [
-                "operation": "trim",
-                "progress": Int(progress)
-            ] as JSObject)
-            
-            // Stop timer when complete
-            if exportSession.progress >= 1.0 || exportSession.status != .exporting {
-                timer.invalidate()
-            }
-        }
-        
-        // Use async export without blocking - completion handler will resolve/reject
-        exportSession.exportAsynchronously { [weak self] in
-            DispatchQueue.main.async {
-                // Stop progress timer
-                progressTimer?.invalidate()
-                progressTimer = nil
-                
-                NSLog("[MediaEditor] Export completed with status: \(exportSession.status.rawValue)")
-                
-                switch exportSession.status {
-                case .completed:
-                    // Verify output file exists and has content
-                    guard FileManager.default.fileExists(atPath: finalOutputPath) else {
-                        NSLog("[MediaEditor] Error: Output file not found at: \(finalOutputPath)")
-                        invoke.reject("Output file was not created at: \(finalOutputPath)")
-                        return
-                    }
-                    
-                    let fileAttributes = try? FileManager.default.attributesOfItem(atPath: finalOutputPath)
-                    let fileSize = fileAttributes?[.size] as? Int64 ?? 0
-                    
-                    NSLog("[MediaEditor] Output file size: \(fileSize) bytes")
-                    
-                    if fileSize == 0 {
-                        NSLog("[MediaEditor] Error: Output file is empty")
-                        invoke.reject("Output file is empty (0 bytes)")
-                        return
-                    }
-                    
-                    NSLog("[MediaEditor] Trim completed successfully: \(finalOutputPath) (\(fileSize) bytes)")
-                    
-                    invoke.resolve([
-                        "success": true,
-                        "outputPath": finalOutputPath,
-                        "durationMs": expectedDuration,
-                        "fileSize": fileSize
-                    ])
-                    
-                case .failed:
-                    let errorMsg = exportSession.error?.localizedDescription ?? "Unknown error"
-                    NSLog("[MediaEditor] Error: Export failed - \(errorMsg)")
-                    if let error = exportSession.error {
-                        NSLog("[MediaEditor] Error details: \(error)")
-                    }
-                    invoke.reject("Export failed: \(errorMsg)")
-                    
-                case .cancelled:
-                    NSLog("[MediaEditor] Export was cancelled")
-                    invoke.reject("Export was cancelled")
-                    
-                default:
-                    NSLog("[MediaEditor] Error: Export status not completed: \(exportSession.status.rawValue)")
-                    invoke.reject("Export did not complete successfully. Status: \(exportSession.status.rawValue)")
-                }
-            }
-        }
-    }
-    
-    @objc public func convert(_ invoke: Invoke) throws {
-        let config = try invoke.parseArgs(ConvertConfig.self)
-        
-        NSLog("[MediaEditor] Convert: input=\(config.inputPath), output=\(config.outputPath), format=\(config.format)")
-        
-        let inputUrl = URL(fileURLWithPath: config.inputPath)
-        
-        guard FileManager.default.fileExists(atPath: config.inputPath) else {
-            NSLog("[MediaEditor] Error: Input file not found: \(config.inputPath)")
-            invoke.reject("Input file not found: \(config.inputPath)")
-            return
-        }
-        
-        // iOS converts MP3/AAC to M4A - track warning for response
-        let actualFormat: String
-        var formatWarning: String? = nil
-        if config.format.lowercased() == "mp3" || config.format.lowercased() == "aac" {
-            actualFormat = "m4a"
-            formatWarning = "iOS does not support direct \(config.format.uppercased()) export. Converted to M4A (AAC) format instead."
-            NSLog("[MediaEditor] Format \(config.format) not supported for export, converting to m4a")
-        } else {
-            actualFormat = config.format
-        }
-        
-        var outputPath = config.outputPath
-        
-        NSLog("[MediaEditor] Output format: \(config.format) -> actual: \(actualFormat)")
-        NSLog("[MediaEditor] Output path before: \(outputPath)")
-        
-        // Remove file:// scheme if present
-        if outputPath.hasPrefix("file://") {
-            outputPath = String(outputPath.dropFirst(7))
-            NSLog("[MediaEditor] Removed file:// scheme: \(outputPath)")
-        }
-        
-        // Decode URI components
-        if let decodedPath = outputPath.removingPercentEncoding {
-            outputPath = decodedPath
-            NSLog("[MediaEditor] Decoded URI: \(outputPath)")
-        }
-        
-        // Remove existing extension and add correct one
-        let urlForPath = URL(fileURLWithPath: outputPath)
-        let pathWithoutExt = urlForPath.deletingPathExtension().path
-        outputPath = "\(pathWithoutExt).\(actualFormat)"
-        NSLog("[MediaEditor] Output path with extension: \(outputPath)")
-        
-        // Ensure absolute path for iOS
-        if !outputPath.hasPrefix("/") {
-            let tempDir = FileManager.default.temporaryDirectory.path
-            outputPath = "\(tempDir)/\(outputPath)"
-            NSLog("[MediaEditor] Converted to absolute path: \(outputPath)")
-        }
-        
-        let outputUrl = URL(fileURLWithPath: outputPath)
-        
-        let directory = outputUrl.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        
-        try? FileManager.default.removeItem(at: outputUrl)
-        
-        let asset = AVAsset(url: inputUrl)
-        let duration = CMTimeGetSeconds(asset.duration)
-        
-        NSLog("[MediaEditor] Asset duration: \(duration) seconds")
-        
-        let durationMs: Int64
-        if duration.isNaN || duration.isInfinite {
-            NSLog("[MediaEditor] Warning: Invalid duration, using 0")
-            durationMs = 0
-        } else {
-            durationMs = Int64(duration * 1000)
-        }
-        
-        guard let fileType = getAVFileType(for: actualFormat) else {
-            NSLog("[MediaEditor] Error: Unsupported format: \(actualFormat)")
-            invoke.reject("Unsupported output format: \(actualFormat). iOS supports: mp4, m4v, m4a, mov, wav, aiff, caf")
-            return
-        }
-        
-        let preset = getExportPreset(for: actualFormat, audioQuality: config.audioQuality, videoQuality: config.videoQuality)
-        
-        NSLog("[MediaEditor] Creating export session with preset: \(preset)")
-        NSLog("[MediaEditor] File type: \(fileType.rawValue)")
-        
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: preset) else {
-            NSLog("[MediaEditor] Error: Failed to create export session")
-            invoke.reject("Failed to create export session")
-            return
-        }
-        
-        exportSession.outputURL = outputUrl
-        exportSession.outputFileType = fileType
-        
-        NSLog("[MediaEditor] Starting export to: \(outputPath)")
-        
-        // Capture values for completion handler
-        let finalOutputPath = outputPath
-        let finalDurationMs = durationMs
-        
-        // Setup progress monitoring timer for convert
-        var progressTimerConvert: Timer?
-        progressTimerConvert = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
-            let progress = exportSession.progress * 100
-            NSLog("[MediaEditor] Convert progress: \(progress)%")
-            self?.trigger("progress", data: [
-                "operation": "convert",
-                "progress": Int(progress)
-            ] as JSObject)
-            
-            if exportSession.progress >= 1.0 || exportSession.status != .exporting {
-                timer.invalidate()
-            }
-        }
-        
-        // Use async export without blocking
-        exportSession.exportAsynchronously { [weak self] in
-            DispatchQueue.main.async {
-                // Stop progress timer
-                progressTimerConvert?.invalidate()
-                progressTimerConvert = nil
-                
-                NSLog("[MediaEditor] Export completed with status: \(exportSession.status.rawValue)")
-                
-                switch exportSession.status {
-                case .completed:
-                    guard FileManager.default.fileExists(atPath: finalOutputPath) else {
-                        NSLog("[MediaEditor] Error: Output file not found at: \(finalOutputPath)")
-                        invoke.reject("Output file was not created at: \(finalOutputPath)")
-                        return
-                    }
-                    
-                    let fileAttributes = try? FileManager.default.attributesOfItem(atPath: finalOutputPath)
-                    let fileSize = fileAttributes?[.size] as? Int64 ?? 0
-                    
-                    NSLog("[MediaEditor] Output file size: \(fileSize) bytes")
-                    
-                    if fileSize == 0 {
-                        NSLog("[MediaEditor] Error: Output file is empty")
-                        invoke.reject("Output file is empty (0 bytes)")
-                        return
-                    }
-                    
-                    NSLog("[MediaEditor] Convert completed successfully: \(finalOutputPath) (\(fileSize) bytes)")
-                    
-                    var response: JSObject = [
-                        "success": true,
-                        "outputPath": finalOutputPath,
-                        "durationMs": Double(finalDurationMs),
-                        "fileSize": Double(fileSize)
-                    ]
-                    
-                    if let warning = formatWarning {
-                        response["warning"] = warning
-                    }
-                    
-                    invoke.resolve(response)
-                    
-                case .failed:
-                    let errorMsg = exportSession.error?.localizedDescription ?? "Unknown error"
-                    NSLog("[MediaEditor] Error: Export failed - \(errorMsg)")
-                    if let error = exportSession.error {
-                        NSLog("[MediaEditor] Error details: \(error)")
-                    }
-                    invoke.reject("Export failed: \(errorMsg)")
-                    
-                case .cancelled:
-                    NSLog("[MediaEditor] Export was cancelled")
-                    invoke.reject("Export was cancelled")
-                    
-                default:
-                    NSLog("[MediaEditor] Error: Export status not completed: \(exportSession.status.rawValue)")
-                    invoke.reject("Export did not complete successfully. Status: \(exportSession.status.rawValue)")
-                }
-            }
-        }
-    }
-    
-    @objc public func extractAudio(_ invoke: Invoke) throws {
-        let config = try invoke.parseArgs(ExtractAudioConfig.self)
-        
-        NSLog("[MediaEditor] ExtractAudio: input=\(config.inputPath), output=\(config.outputPath), format=\(config.format)")
-        
-        let inputUrl = URL(fileURLWithPath: config.inputPath)
-        
-        guard FileManager.default.fileExists(atPath: config.inputPath) else {
-            NSLog("[MediaEditor] Error: Input file not found: \(config.inputPath)")
-            invoke.reject("Input file not found: \(config.inputPath)")
-            return
-        }
-        
-        // iOS converts MP3/AAC to M4A - track warning for response
-        let actualFormat: String
-        var formatWarning: String? = nil
-        if config.format.lowercased() == "mp3" || config.format.lowercased() == "aac" {
-            actualFormat = "m4a"
-            formatWarning = "iOS does not support direct \(config.format.uppercased()) export. Extracted to M4A (AAC) format instead."
-            NSLog("[MediaEditor] Format \(config.format) not supported for export, converting to m4a")
-        } else {
-            actualFormat = config.format
-        }
-        
-        var outputPath = config.outputPath
-        
-        NSLog("[MediaEditor] Output format: \(config.format) -> actual: \(actualFormat)")
-        NSLog("[MediaEditor] Output path before: \(outputPath)")
-        
-        // Remove file:// scheme if present
-        if outputPath.hasPrefix("file://") {
-            outputPath = String(outputPath.dropFirst(7))
-            NSLog("[MediaEditor] Removed file:// scheme: \(outputPath)")
-        }
-        
-        // Decode URI components
-        if let decodedPath = outputPath.removingPercentEncoding {
-            outputPath = decodedPath
-            NSLog("[MediaEditor] Decoded URI: \(outputPath)")
-        }
-        
-        // Remove existing extension and add correct one
-        let urlForPath = URL(fileURLWithPath: outputPath)
-        let pathWithoutExt = urlForPath.deletingPathExtension().path
-        outputPath = "\(pathWithoutExt).\(actualFormat)"
-        NSLog("[MediaEditor] Output path with extension: \(outputPath)")
-        
-        // Ensure absolute path for iOS
-        if !outputPath.hasPrefix("/") {
-            let tempDir = FileManager.default.temporaryDirectory.path
-            outputPath = "\(tempDir)/\(outputPath)"
-            NSLog("[MediaEditor] Converted to absolute path: \(outputPath)")
-        }
-        
-        let outputUrl = URL(fileURLWithPath: outputPath)
-        
-        let directory = outputUrl.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        
-        try? FileManager.default.removeItem(at: outputUrl)
-        
-        guard let fileType = getAVFileType(for: actualFormat) else {
-            NSLog("[MediaEditor] Error: Unsupported format: \(actualFormat)")
-            invoke.reject("Unsupported output format: \(actualFormat). iOS supports: m4a, wav, aiff, caf for audio")
-            return
-        }
-        
-        let asset = AVAsset(url: inputUrl)
-        
-        let audioTracks = asset.tracks(withMediaType: .audio)
-        guard !audioTracks.isEmpty else {
-            NSLog("[MediaEditor] Error: No audio track found")
-            invoke.reject("No audio track found in input file")
-            return
-        }
-        
-        let duration = CMTimeGetSeconds(asset.duration)
-        
-        NSLog("[MediaEditor] Asset duration: \(duration) seconds")
-        
-        let durationMs: Int64
-        if duration.isNaN || duration.isInfinite {
-            NSLog("[MediaEditor] Warning: Invalid duration, using 0")
-            durationMs = 0
-        } else {
-            durationMs = Int64(duration * 1000)
-        }
-        
-        NSLog("[MediaEditor] Creating export session with preset: AVAssetExportPresetAppleM4A")
-        NSLog("[MediaEditor] File type: \(fileType.rawValue)")
-        
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            NSLog("[MediaEditor] Error: Failed to create export session")
-            invoke.reject("Failed to create export session")
-            return
-        }
-        
-        exportSession.outputURL = outputUrl
-        exportSession.outputFileType = fileType
-        
-        NSLog("[MediaEditor] Starting export to: \(outputPath)")
-        
-        // Capture values for completion handler
-        let finalOutputPath = outputPath
-        let finalDurationMs = durationMs
-        
-        // Setup progress monitoring timer for extractAudio
-        var progressTimerExtract: Timer?
-        progressTimerExtract = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
-            let progress = exportSession.progress * 100
-            NSLog("[MediaEditor] ExtractAudio progress: \(progress)%")
-            self?.trigger("progress", data: [
-                "operation": "extractAudio",
-                "progress": Int(progress)
-            ] as JSObject)
-            
-            if exportSession.progress >= 1.0 || exportSession.status != .exporting {
-                timer.invalidate()
-            }
-        }
-        
-        // Use async export without blocking
-        exportSession.exportAsynchronously { [weak self] in
-            DispatchQueue.main.async {
-                // Stop progress timer
-                progressTimerExtract?.invalidate()
-                progressTimerExtract = nil
-                
-                NSLog("[MediaEditor] Export completed with status: \(exportSession.status.rawValue)")
-                
-                switch exportSession.status {
-                case .completed:
-                    guard FileManager.default.fileExists(atPath: finalOutputPath) else {
-                        NSLog("[MediaEditor] Error: Output file not found at: \(finalOutputPath)")
-                        invoke.reject("Output file was not created at: \(finalOutputPath)")
-                        return
-                    }
-                    
-                    let fileAttributes = try? FileManager.default.attributesOfItem(atPath: finalOutputPath)
-                    let fileSize = fileAttributes?[.size] as? Int64 ?? 0
-                    
-                    NSLog("[MediaEditor] Output file size: \(fileSize) bytes")
-                    
-                    if fileSize == 0 {
-                        NSLog("[MediaEditor] Error: Output file is empty")
-                        invoke.reject("Output file is empty (0 bytes)")
-                        return
-                    }
-                    
-                    NSLog("[MediaEditor] ExtractAudio completed successfully: \(finalOutputPath) (\(fileSize) bytes)")
-                    
-                    var response: JSObject = [
-                        "success": true,
-                        "outputPath": finalOutputPath,
-                        "durationMs": Double(finalDurationMs),
-                        "fileSize": Double(fileSize)
-                    ]
-                    
-                    if let warning = formatWarning {
-                        response["warning"] = warning
-                    }
-                    
-                    invoke.resolve(response)
-                    
-                case .failed:
-                    let errorMsg = exportSession.error?.localizedDescription ?? "Unknown error"
-                    NSLog("[MediaEditor] Error: Export failed - \(errorMsg)")
-                    if let error = exportSession.error {
-                        NSLog("[MediaEditor] Error details: \(error)")
-                    }
-                    invoke.reject("Export failed: \(errorMsg)")
-                    
-                case .cancelled:
-                    NSLog("[MediaEditor] Export was cancelled")
-                    invoke.reject("Export was cancelled")
-                    
-                default:
-                    NSLog("[MediaEditor] Error: Export status not completed: \(exportSession.status.rawValue)")
-                    invoke.reject("Export did not complete successfully. Status: \(exportSession.status.rawValue)")
-                }
-            }
-        }
-    }
-    
-    @objc public func play(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] ============================================")
-        NSLog("[MediaEditor] play() CALLED")
-        
-        let config = try invoke.parseArgs(PlayConfig.self)
-        NSLog("[MediaEditor]   FilePath: \(config.filePath)")
-        NSLog("[MediaEditor]   Volume: \(config.volume ?? currentVolume)")
-        
-        guard FileManager.default.fileExists(atPath: config.filePath) else {
-            NSLog("[MediaEditor]   ERROR: File not found")
-            invoke.reject("File not found: \(config.filePath)")
-            return
-        }
-        
-        stopPlayback()
-        NSLog("[MediaEditor]   Previous playback stopped")
-        
-        let url = URL(fileURLWithPath: config.filePath)
-        let volume = config.volume ?? currentVolume
-        currentVolume = volume
-        
-        let asset = AVAsset(url: url)
-        let videoTracks = asset.tracks(withMediaType: .video)
-        NSLog("[MediaEditor]   Video tracks: \(videoTracks.count)")
-        
-        if videoTracks.isEmpty {
-            NSLog("[MediaEditor]   Using AVAudioPlayer")
-            do {
-                audioPlayer = try AVAudioPlayer(contentsOf: url)
-                audioPlayer?.volume = volume
-                audioPlayer?.play()
-                isUsingVideoPlayer = false
-                NSLog("[MediaEditor]   Audio playback started")
-            } catch {
-                NSLog("[MediaEditor]   ERROR: \(error.localizedDescription)")
-                invoke.reject("Failed to play audio: \(error.localizedDescription)")
-                return
-            }
-        } else {
-            NSLog("[MediaEditor]   Using AVPlayer")
-            let playerItem = AVPlayerItem(url: url)
-            videoPlayer = AVPlayer(playerItem: playerItem)
-            videoPlayer?.volume = volume
-            videoPlayer?.play()
-            isUsingVideoPlayer = true
-            NSLog("[MediaEditor]   Video playback started")
-        }
-        
-        invoke.resolve([:])
-    }
-    
-    @objc public func pause(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] pause() CALLED - isUsingVideoPlayer: \(isUsingVideoPlayer)")
-        if isUsingVideoPlayer {
-            videoPlayer?.pause()
-        } else {
-            audioPlayer?.pause()
-        }
-        NSLog("[MediaEditor]   Paused")
-        invoke.resolve([:])
-    }
-    
-    @objc public func resume(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] resume() CALLED - isUsingVideoPlayer: \(isUsingVideoPlayer)")
-        if isUsingVideoPlayer {
-            videoPlayer?.play()
-        } else {
-            audioPlayer?.play()
-        }
-        NSLog("[MediaEditor]   Resumed")
-        invoke.resolve([:])
-    }
-    
-    @objc public func stop(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] stop() CALLED")
-        stopPlayback()
-        NSLog("[MediaEditor]   Stopped")
-        // Resolve with no payload (Unit) to match the expected return type on the JS/TS side
+
+    @objc public func setupEventRelay(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(SetupEventRelayArgs.self)
+        eventChannel = args.channel
         invoke.resolve()
     }
-    
-    @objc public func seek(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] seek() CALLED")
-        
-        let config = try invoke.parseArgs(SeekConfig.self)
-        let positionMs = config.positionMs
-        NSLog("[MediaEditor]   Position: \(positionMs)ms")
-        
-        let time = CMTime(value: positionMs, timescale: 1000)
-        
-        if isUsingVideoPlayer {
-            videoPlayer?.seek(to: time)
-            NSLog("[MediaEditor]   Video player seeked")
-        } else {
-            audioPlayer?.currentTime = TimeInterval(positionMs) / 1000.0
-            NSLog("[MediaEditor]   Audio player seeked")
-        }
-        
-        invoke.resolve([:])
+
+    // MARK: - Helpers
+
+    private func withState<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
     }
-    
-    @objc public func getPlaybackStatus(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] getPlaybackStatus() CALLED")
-        
-        var isPlaying = false
-        var isPaused = false
-        var currentPositionMs: Int64 = 0
-        var durationMs: Int64 = 0
-        
-        if isUsingVideoPlayer {
-            if let player = videoPlayer {
-                isPlaying = player.rate > 0
-                isPaused = player.rate == 0 && CMTimeGetSeconds(player.currentTime()) > 0
-                
-                let currentTime = CMTimeGetSeconds(player.currentTime())
-                if !currentTime.isNaN && !currentTime.isInfinite {
-                    currentPositionMs = Int64(currentTime * 1000)
+
+    private func onMain(_ body: @escaping () -> Void) {
+        if Thread.isMainThread {
+            body()
+        } else {
+            DispatchQueue.main.async(execute: body)
+        }
+    }
+
+    /// A repeating progress ticker that does not need a run loop.
+    ///
+    /// Tauri runs plugin commands on a plain `DispatchQueue`, which has no run
+    /// loop attached — so `Timer.scheduledTimer` was scheduled onto a run loop
+    /// nobody spins and never fired once. Progress on iOS was silently dead.
+    private func startProgressTimer(
+        _ session: AVAssetExportSession,
+        operation: String
+    ) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            try? self.eventChannel?.send(
+                ProgressRelayPayload(
+                    operation: operation,
+                    progress: Progress.percent(session.progress)
+                )
+            )
+        }
+        timer.resume()
+        return timer
+    }
+
+    private func fileSize(at path: String) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int64 ?? 0
+    }
+
+    /// Where output goes when the caller gave a relative path.
+    private var fallbackDirectory: String {
+        cacheDirectory.path
+    }
+
+    /// The directory `selectMediaFile` copies into and `cleanupCache` empties.
+    ///
+    /// These used to disagree — cleanup pointed at a `media_editor_cache`
+    /// folder nothing ever wrote to, so it always reported zero files deleted
+    /// while the real cache grew without bound.
+    private var cacheDirectory: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("media-toolkit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func runExport(
+        _ invoke: Invoke,
+        asset: AVAsset,
+        plan: ExportPlan,
+        outputPath: String,
+        timeRange: CMTimeRange?,
+        operation: String,
+        durationMs: Int64,
+        extraWarning: String? = nil
+    ) {
+        let outputUrl = URL(fileURLWithPath: outputPath)
+        try? FileManager.default.createDirectory(
+            at: outputUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: outputUrl)
+
+        guard let session = AVAssetExportSession(asset: asset, presetName: plan.preset) else {
+            invoke.reject(
+                "Failed to create an export session for \(plan.fileExtension)",
+                code: ErrorCodes.exportFailed)
+            return
+        }
+
+        guard session.supportedFileTypes.contains(plan.fileType) else {
+            // Reaching the export with a preset that cannot write the requested
+            // container just yields `.failed` with no useful message; saying so
+            // up front is what turns it into an actionable error.
+            invoke.reject(
+                "iOS cannot write \(plan.fileExtension.uppercased()) from this source "
+                    + "(the \(plan.preset) preset supports "
+                    + "\(session.supportedFileTypes.map { $0.rawValue }.joined(separator: ", ")))",
+                code: ErrorCodes.unsupportedFormat)
+            return
+        }
+
+        session.outputURL = outputUrl
+        session.outputFileType = plan.fileType
+        if let timeRange = timeRange {
+            session.timeRange = timeRange
+        }
+
+        let timer = startProgressTimer(session, operation: operation)
+
+        session.exportAsynchronously {
+            timer.cancel()
+
+            switch session.status {
+            case .completed:
+                let size = self.fileSize(at: outputPath)
+                guard FileManager.default.fileExists(atPath: outputPath), size > 0 else {
+                    try? FileManager.default.removeItem(atPath: outputPath)
+                    invoke.reject(
+                        "The export produced no output at \(outputPath)",
+                        code: ErrorCodes.exportFailed)
+                    return
                 }
-                
-                if let duration = player.currentItem?.duration {
-                    let durationSecs = CMTimeGetSeconds(duration)
-                    if !durationSecs.isNaN && !durationSecs.isInfinite {
-                        durationMs = Int64(durationSecs * 1000)
+
+                try? self.eventChannel?.send(
+                    ProgressRelayPayload(operation: operation, progress: 100))
+
+                var response: JsonObject = [
+                    "success": true,
+                    "outputPath": outputPath,
+                    "durationMs": durationMs,
+                    "fileSize": size,
+                ]
+                let warnings = [plan.warning, extraWarning].compactMap { $0 }
+                if !warnings.isEmpty {
+                    response["warning"] = warnings.joined(separator: " ")
+                }
+                invoke.resolve(response)
+
+            case .cancelled:
+                try? FileManager.default.removeItem(atPath: outputPath)
+                invoke.reject("Export was cancelled", code: ErrorCodes.cancelled)
+
+            default:
+                try? FileManager.default.removeItem(atPath: outputPath)
+                let message = session.error?.localizedDescription ?? "unknown error"
+                invoke.reject("Export failed: \(message)", code: self.code(for: session.error))
+            }
+        }
+    }
+
+    private func code(for error: Error?) -> String {
+        guard let error = error as NSError? else { return ErrorCodes.exportFailed }
+        switch error.code {
+        case NSFileWriteOutOfSpaceError: return ErrorCodes.insufficientStorage
+        case NSFileWriteNoPermissionError, NSFileReadNoPermissionError:
+            return ErrorCodes.permissionDenied
+        case NSFileNoSuchFileError, NSFileReadNoSuchFileError: return ErrorCodes.fileNotFound
+        default:
+            return error.domain == AVFoundationErrorDomain
+                ? ErrorCodes.unsupportedCodec : ErrorCodes.exportFailed
+        }
+    }
+
+    private func requirePlan(
+        _ invoke: Invoke, format: String, audioQuality: String?, videoQuality: String?,
+        preserveQuality: Bool = false
+    ) -> ExportPlan? {
+        guard
+            let plan = ExportSupport.plan(
+                format: format, audioQuality: audioQuality, videoQuality: videoQuality,
+                preserveQuality: preserveQuality)
+        else {
+            invoke.reject(
+                "iOS cannot write '\(format)'. Supported here: \(ExportSupport.supportedList).",
+                code: ErrorCodes.unsupportedFormat)
+            return nil
+        }
+        return plan
+    }
+
+    private func requireInput(_ invoke: Invoke, _ path: String) -> AVAsset? {
+        guard FileManager.default.fileExists(atPath: path) else {
+            invoke.reject("Input file not found: \(path)", code: ErrorCodes.fileNotFound)
+            return nil
+        }
+        return AVAsset(url: URL(fileURLWithPath: path))
+    }
+
+    private func durationMs(of asset: AVAsset) -> Int64 {
+        let seconds = CMTimeGetSeconds(asset.duration)
+        guard seconds.isFinite, seconds >= 0 else { return 0 }
+        return Int64(seconds * 1000)
+    }
+
+    // MARK: - Media info
+
+    @objc public func getMediaInfo(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(GetMediaInfoArgs.self)
+        guard let asset = requireInput(invoke, args.filePath) else { return }
+
+        let url = URL(fileURLWithPath: args.filePath)
+        let size = fileSize(at: args.filePath)
+
+        var result: JsonObject = [
+            "path": args.filePath,
+            "durationMs": durationMs(of: asset),
+            "fileSize": size,
+            "format": url.pathExtension.lowercased(),
+        ]
+
+        var mediaType = "unknown"
+        let audioTracks = asset.tracks(withMediaType: .audio)
+        let videoTracks = asset.tracks(withMediaType: .video)
+
+        result["hasAudio"] = !audioTracks.isEmpty
+        result["hasVideo"] = !videoTracks.isEmpty
+
+        if let audioTrack = audioTracks.first {
+            mediaType = "audio"
+            if let descriptions = audioTrack.formatDescriptions as? [CMFormatDescription],
+                let description = descriptions.first
+            {
+                if let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?
+                    .pointee
+                {
+                    result["sampleRate"] = Int(basic.mSampleRate)
+                    result["channels"] = Int(basic.mChannelsPerFrame)
+                }
+                result["audioCodec"] = fourCCToString(
+                    CMFormatDescriptionGetMediaSubType(description))
+            }
+            result["audioBitrate"] = Int(audioTrack.estimatedDataRate)
+        }
+
+        if let videoTrack = videoTracks.first {
+            mediaType = "video"
+            let size = videoTrack.naturalSize
+            result["width"] = Int(abs(size.width))
+            result["height"] = Int(abs(size.height))
+            result["frameRate"] = Double(videoTrack.nominalFrameRate)
+            result["videoBitrate"] = Int(videoTrack.estimatedDataRate)
+            if let descriptions = videoTrack.formatDescriptions as? [CMFormatDescription],
+                let description = descriptions.first
+            {
+                result["videoCodec"] = fourCCToString(
+                    CMFormatDescriptionGetMediaSubType(description))
+            }
+        }
+
+        result["mediaType"] = mediaType
+        invoke.resolve(result)
+    }
+
+    // MARK: - Editing
+
+    @objc public func trim(_ invoke: Invoke) throws {
+        let config = try invoke.parseArgs(TrimConfig.self)
+        guard let asset = requireInput(invoke, config.inputPath) else { return }
+
+        let total = durationMs(of: asset)
+        guard total > 0 else {
+            invoke.reject(
+                "Invalid or corrupted media file: cannot determine duration",
+                code: ErrorCodes.unsupportedFormat)
+            return
+        }
+
+        if let reason = TimeRange.reject(
+            startMs: config.startMs, endMs: config.endMs, durationMs: total)
+        {
+            invoke.reject(reason, code: ErrorCodes.invalidTimeRange)
+            return
+        }
+
+        let requestedFormat =
+            config.format ?? URL(fileURLWithPath: config.inputPath).pathExtension
+        // preserveQuality means "do not re-encode", which is what the passthrough
+        // preset does — for audio as well as video. It was previously parsed and
+        // then ignored, so an audio trim always re-encoded through AppleM4A.
+        guard
+            let plan = requirePlan(
+                invoke, format: requestedFormat, audioQuality: config.audioQuality,
+                videoQuality: config.videoQuality,
+                preserveQuality: config.preserveQuality == true)
+        else { return }
+
+        let outputPath = OutputPath.resolve(
+            config.outputPath, fileExtension: plan.fileExtension,
+            fallbackDirectory: fallbackDirectory)
+
+        let range = CMTimeRange(
+            start: CMTime(value: config.startMs, timescale: 1000),
+            end: CMTime(value: config.endMs, timescale: 1000))
+
+        runExport(
+            invoke, asset: asset, plan: plan, outputPath: outputPath, timeRange: range,
+            operation: "trim", durationMs: config.endMs - config.startMs)
+    }
+
+    @objc public func convert(_ invoke: Invoke) throws {
+        let config = try invoke.parseArgs(ConvertConfig.self)
+        guard let asset = requireInput(invoke, config.inputPath) else { return }
+        guard
+            let plan = requirePlan(
+                invoke, format: config.format, audioQuality: config.audioQuality,
+                videoQuality: config.videoQuality)
+        else { return }
+
+        if ExportSupport.plan(format: config.format)?.fileType == .m4a,
+            asset.tracks(withMediaType: .audio).isEmpty
+        {
+            invoke.reject("No audio track found in input file", code: ErrorCodes.noAudioTrack)
+            return
+        }
+
+        let outputPath = OutputPath.resolve(
+            config.outputPath, fileExtension: plan.fileExtension,
+            fallbackDirectory: fallbackDirectory)
+
+        runExport(
+            invoke, asset: asset, plan: plan, outputPath: outputPath, timeRange: nil,
+            operation: "convert", durationMs: durationMs(of: asset))
+    }
+
+    @objc public func extractAudio(_ invoke: Invoke) throws {
+        let config = try invoke.parseArgs(ExtractAudioConfig.self)
+        guard let asset = requireInput(invoke, config.inputPath) else { return }
+
+        guard !asset.tracks(withMediaType: .audio).isEmpty else {
+            invoke.reject("No audio track found in input file", code: ErrorCodes.noAudioTrack)
+            return
+        }
+        guard
+            let plan = requirePlan(
+                invoke, format: config.format, audioQuality: config.audioQuality,
+                videoQuality: nil)
+        else { return }
+
+        let outputPath = OutputPath.resolve(
+            config.outputPath, fileExtension: plan.fileExtension,
+            fallbackDirectory: fallbackDirectory)
+
+        runExport(
+            invoke, asset: asset, plan: plan, outputPath: outputPath, timeRange: nil,
+            operation: "extractAudio", durationMs: durationMs(of: asset))
+    }
+
+    // MARK: - Playback
+
+    @objc public func play(_ invoke: Invoke) throws {
+        let config = try invoke.parseArgs(PlayConfig.self)
+
+        guard FileManager.default.fileExists(atPath: config.filePath) else {
+            invoke.reject("File not found: \(config.filePath)", code: ErrorCodes.fileNotFound)
+            return
+        }
+
+        let url = URL(fileURLWithPath: config.filePath)
+        let asset = AVAsset(url: url)
+        let hasVideo = !asset.tracks(withMediaType: .video).isEmpty
+        let volume = (config.volume ?? currentVolume).clampedVolume
+        let startSeconds = Double(max(config.startMs ?? 0, 0)) / 1000.0
+        let loop = config.loopPlayback == true
+
+        // Without an active playback session the audio is silenced by the ring
+        // switch, which looks exactly like a broken plugin.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+
+        stopPlayback()
+
+        if hasVideo {
+            onMain { [weak self] in
+                guard let self = self else { return }
+                let player = AVPlayer(url: url)
+                player.volume = volume
+                if startSeconds > 0 {
+                    player.seek(to: CMTime(seconds: startSeconds, preferredTimescale: 1000))
+                }
+
+                // An AVPlayer with no layer decodes audio only, so video
+                // playback looked silently broken. AVPlayerViewController gives
+                // it a surface and the standard transport controls.
+                let controller = AVPlayerViewController()
+                controller.player = player
+
+                if loop {
+                    self.videoLooper = NotificationCenter.default.addObserver(
+                        forName: .AVPlayerItemDidPlayToEndTime,
+                        object: player.currentItem, queue: .main
+                    ) { [weak player] _ in
+                        player?.seek(to: .zero)
+                        player?.play()
                     }
                 }
+
+                self.withState {
+                    self.videoPlayer = player
+                    self.videoController = controller
+                    self.isUsingVideoPlayer = true
+                    self.currentVolume = volume
+                }
+
+                if let host = Self.topViewController() {
+                    host.present(controller, animated: true) { player.play() }
+                } else {
+                    player.play()
+                }
+                invoke.resolve()
             }
-        } else {
+            return
+        }
+
+        do {
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.volume = volume
+            player.numberOfLoops = loop ? -1 : 0
+            if startSeconds > 0 {
+                player.currentTime = min(startSeconds, player.duration)
+            }
+            player.play()
+            withState {
+                audioPlayer = player
+                isUsingVideoPlayer = false
+                currentVolume = volume
+            }
+            invoke.resolve()
+        } catch {
+            invoke.reject(
+                "Failed to play audio: \(error.localizedDescription)",
+                code: ErrorCodes.playbackError)
+        }
+    }
+
+    @objc public func pause(_ invoke: Invoke) throws {
+        let handled = withState { () -> Bool in
+            if isUsingVideoPlayer, let player = videoPlayer {
+                player.pause()
+                return true
+            }
             if let player = audioPlayer {
+                player.pause()
+                return true
+            }
+            return false
+        }
+        guard handled else {
+            invoke.reject("Nothing is playing", code: ErrorCodes.noMediaLoaded)
+            return
+        }
+        invoke.resolve()
+    }
+
+    @objc public func resume(_ invoke: Invoke) throws {
+        let handled = withState { () -> Bool in
+            if isUsingVideoPlayer, let player = videoPlayer {
+                player.play()
+                return true
+            }
+            if let player = audioPlayer {
+                player.play()
+                return true
+            }
+            return false
+        }
+        guard handled else {
+            invoke.reject("Nothing is playing", code: ErrorCodes.noMediaLoaded)
+            return
+        }
+        invoke.resolve()
+    }
+
+    @objc public func stop(_ invoke: Invoke) throws {
+        stopPlayback()
+        invoke.resolve()
+    }
+
+    @objc public func seek(_ invoke: Invoke) throws {
+        let config = try invoke.parseArgs(SeekConfig.self)
+        let position = max(config.positionMs, 0)
+
+        let handled = withState { () -> Bool in
+            if isUsingVideoPlayer, let player = videoPlayer {
+                player.seek(to: CMTime(value: position, timescale: 1000))
+                return true
+            }
+            if let player = audioPlayer {
+                player.currentTime = min(Double(position) / 1000.0, player.duration)
+                return true
+            }
+            return false
+        }
+        guard handled else {
+            invoke.reject("Nothing is playing", code: ErrorCodes.noMediaLoaded)
+            return
+        }
+        invoke.resolve()
+    }
+
+    @objc public func getPlaybackStatus(_ invoke: Invoke) throws {
+        let payload = withState { () -> JsonObject in
+            var isPlaying = false
+            var isPaused = false
+            var positionMs: Int64 = 0
+            var totalMs: Int64 = 0
+            var filePath: String?
+
+            if isUsingVideoPlayer, let player = videoPlayer {
+                isPlaying = player.rate > 0
+                let current = CMTimeGetSeconds(player.currentTime())
+                if current.isFinite, current >= 0 { positionMs = Int64(current * 1000) }
+                if let duration = player.currentItem?.duration {
+                    let seconds = CMTimeGetSeconds(duration)
+                    if seconds.isFinite, seconds >= 0 { totalMs = Int64(seconds * 1000) }
+                }
+                isPaused = !isPlaying && positionMs > 0
+                filePath = (player.currentItem?.asset as? AVURLAsset)?.url.path
+            } else if let player = audioPlayer {
                 isPlaying = player.isPlaying
-                isPaused = !player.isPlaying && player.currentTime > 0
-                
-                let currentTime = player.currentTime
-                if !currentTime.isNaN && !currentTime.isInfinite {
-                    currentPositionMs = Int64(currentTime * 1000)
+                if player.currentTime.isFinite, player.currentTime >= 0 {
+                    positionMs = Int64(player.currentTime * 1000)
                 }
-                
-                let duration = player.duration
-                if !duration.isNaN && !duration.isInfinite {
-                    durationMs = Int64(duration * 1000)
+                if player.duration.isFinite, player.duration >= 0 {
+                    totalMs = Int64(player.duration * 1000)
                 }
+                isPaused = !isPlaying && positionMs > 0
+                filePath = player.url?.path
+            }
+
+            var payload: JsonObject = [
+                "isPlaying": isPlaying,
+                "isPaused": isPaused,
+                "currentPositionMs": positionMs,
+                "durationMs": totalMs,
+                "volume": currentVolume,
+            ]
+            if let filePath = filePath { payload["filePath"] = filePath }
+            return payload
+        }
+        invoke.resolve(payload)
+    }
+
+    @objc public func setVolume(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(SetVolumeArgs.self)
+        withState {
+            currentVolume = args.volume.clampedVolume
+            if isUsingVideoPlayer {
+                videoPlayer?.volume = currentVolume
+            } else {
+                audioPlayer?.volume = currentVolume
             }
         }
-        
-        NSLog("[MediaEditor]   isPlaying: \(isPlaying), isPaused: \(isPaused)")
-        NSLog("[MediaEditor]   Position: \(currentPositionMs)ms / \(durationMs)ms")
-        
-        invoke.resolve([
-            "isPlaying": isPlaying,
-            "isPaused": isPaused,
-            "currentPositionMs": currentPositionMs,
-            "durationMs": durationMs,
-            "volume": currentVolume
-        ])
+        invoke.resolve()
     }
-    
-    @objc public func setVolume(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] setVolume() CALLED")
-        
-        let args = try invoke.parseArgs(SetVolumeArgs.self)
-        let newVolume = min(max(args.volume, 0), 1)
-        NSLog("[MediaEditor]   Volume: \(args.volume) -> \(newVolume) (clamped)")
-        
-        currentVolume = newVolume
-        
-        if isUsingVideoPlayer {
-            videoPlayer?.volume = currentVolume
-        } else {
-            audioPlayer?.volume = currentVolume
-        }
-        
-        invoke.resolve([:])
-    }
-    
-    // MARK: - Helper Methods
-    
+
     private func stopPlayback() {
-        NSLog("[MediaEditor] stopPlayback() - stopping audio and video players")
-        audioPlayer?.stop()
-        audioPlayer = nil
-        videoPlayer?.pause()
-        videoPlayer = nil
+        let controller: AVPlayerViewController? = withState {
+            audioPlayer?.stop()
+            audioPlayer = nil
+            videoPlayer?.pause()
+            videoPlayer = nil
+            if let looper = videoLooper {
+                NotificationCenter.default.removeObserver(looper)
+                videoLooper = nil
+            }
+            // Leaving this set made every later pause/resume/seek take the
+            // video branch and silently no-op after a stop.
+            isUsingVideoPlayer = false
+            let controller = videoController
+            videoController = nil
+            return controller
+        }
+
+        if let controller = controller {
+            onMain { controller.dismiss(animated: true) }
+        }
     }
-    
+
+    // MARK: - Helper Methods
+
+    private static func topViewController() -> UIViewController? {
+        var root: UIViewController?
+        if #available(iOS 15.0, *) {
+            root =
+                UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }?
+                .rootViewController
+        } else {
+            root = UIApplication.shared.windows.first?.rootViewController
+        }
+        guard var top = root else { return nil }
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
     private func fourCCToString(_ fourCC: FourCharCode) -> String {
         let bytes = [
-            Character(UnicodeScalar((fourCC >> 24) & 0xFF)!),
-            Character(UnicodeScalar((fourCC >> 16) & 0xFF)!),
-            Character(UnicodeScalar((fourCC >> 8) & 0xFF)!),
-            Character(UnicodeScalar(fourCC & 0xFF)!)
+            UInt8((fourCC >> 24) & 0xFF), UInt8((fourCC >> 16) & 0xFF),
+            UInt8((fourCC >> 8) & 0xFF), UInt8(fourCC & 0xFF),
         ]
-        return String(bytes).trimmingCharacters(in: .whitespaces)
+        return String(decoding: bytes, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    
-    private func getAVFileType(for format: String) -> AVFileType? {
-        // iOS AVAssetExportSession only supports these formats
-        switch format.lowercased() {
-        case "mp4", "m4v":
-            return .mp4
-        case "m4a", "mp3", "aac": // Convert mp3/aac to m4a on iOS
-            return .m4a
-        case "mov":
-            return .mov
-        case "wav":
-            return .wav
-        case "aiff", "aif":
-            return .aiff
-        case "caf":
-            return .caf
-        default:
-            return nil // Unsupported format
-        }
-    }
-    
-    private func getExportPreset(for format: String, audioQuality: String?, videoQuality: String?) -> String {
-        let audioFormats = ["mp3", "m4a", "aac", "wav", "flac", "ogg"]
-        if audioFormats.contains(format.lowercased()) {
-            return AVAssetExportPresetAppleM4A
-        }
-        
-        switch videoQuality?.lowercased() {
-        case "low":
-            return AVAssetExportPresetLowQuality
-        case "medium":
-            return AVAssetExportPresetMediumQuality
-        case "high":
-            return AVAssetExportPresetHighestQuality
-        case "original":
-            return AVAssetExportPresetPassthrough
-        default:
-            return AVAssetExportPresetMediumQuality
-        }
-    }
-    
+
     // MARK: - Native File Picker
-    
+
     @objc public func selectMediaFile(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] Opening native file picker")
-        
-        DispatchQueue.main.async { [weak self] in
+        onMain { [weak self] in
             guard let self = self else {
-                invoke.reject("Plugin instance not available")
+                invoke.reject("Plugin instance not available", code: ErrorCodes.playbackError)
                 return
             }
-            
-            var types: [UTType] = []
-            if #available(iOS 14.0, *) {
-                types = [UTType.movie, UTType.audio, UTType.video, UTType.mpeg4Movie, UTType.quickTimeMovie, UTType.mp3, UTType.wav, UTType.aiff]
-            }
-            
+
             let picker: UIDocumentPickerViewController
             if #available(iOS 14.0, *) {
-                picker = UIDocumentPickerViewController(forOpeningContentTypes: types)
+                picker = UIDocumentPickerViewController(forOpeningContentTypes: [
+                    .movie, .audio, .video,
+                ])
             } else {
-                let legacyTypes = [
-                    kUTTypeMovie as String,
-                    kUTTypeAudio as String,
-                    kUTTypeVideo as String,
-                    kUTTypeMPEG4 as String,
-                    kUTTypeQuickTimeMovie as String,
-                    kUTTypeMP3 as String,
-                    kUTTypeWaveformAudio as String
-                ]
-                picker = UIDocumentPickerViewController(documentTypes: legacyTypes, in: .import)
+                picker = UIDocumentPickerViewController(
+                    documentTypes: [
+                        kUTTypeMovie as String, kUTTypeAudio as String, kUTTypeVideo as String,
+                    ], in: .import)
             }
-            
+
             picker.delegate = self
             picker.allowsMultipleSelection = false
-            
+
             self.filePickerCompletion = { [weak self] url in
-                if let url = url {
-                    // Copy to app's cache directory for reliable access
-                    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-                    let destinationURL = cacheDir.appendingPathComponent(url.lastPathComponent)
-                    
-                    do {
-                        // Remove existing file if present
-                        if FileManager.default.fileExists(atPath: destinationURL.path) {
-                            try FileManager.default.removeItem(at: destinationURL)
-                        }
-                        
-                        // Start accessing security-scoped resource
-                        let accessing = url.startAccessingSecurityScopedResource()
-                        defer {
-                            if accessing {
-                                url.stopAccessingSecurityScopedResource()
-                            }
-                        }
-                        
-                        try FileManager.default.copyItem(at: url, to: destinationURL)
-                        
-                        NSLog("[MediaEditor] File copied to cache: \(destinationURL.path)")
-                        
-                        invoke.resolve([
-                            "success": true,
-                            "filePath": destinationURL.path
-                        ])
-                    } catch {
-                        NSLog("[MediaEditor] Error copying file: \(error.localizedDescription)")
-                        invoke.reject("Failed to copy file: \(error.localizedDescription)")
-                    }
-                } else {
-                    invoke.reject("File selection cancelled")
+                defer { self?.filePickerCompletion = nil }
+                guard let self = self, let url = url else {
+                    invoke.reject("File selection cancelled", code: ErrorCodes.fileNotFound)
+                    return
                 }
-                self?.filePickerCompletion = nil
+
+                // Copying can take a while for a large video, so it must not
+                // sit on the main queue that is dismissing the picker.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let accessing = url.startAccessingSecurityScopedResource()
+                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+                    // The name is qualified so two picks with the same display
+                    // name do not overwrite each other in the cache.
+                    let unique = String(abs(url.absoluteString.hashValue), radix: 16)
+                    let base = url.deletingPathExtension().lastPathComponent
+                    let ext = url.pathExtension
+                    let name = ext.isEmpty ? "\(base)_\(unique)" : "\(base)_\(unique).\(ext)"
+                    let destination = self.cacheDirectory.appendingPathComponent(name)
+
+                    do {
+                        if FileManager.default.fileExists(atPath: destination.path) {
+                            try FileManager.default.removeItem(at: destination)
+                        }
+                        try FileManager.default.copyItem(at: url, to: destination)
+                        invoke.resolve(["success": true, "filePath": destination.path])
+                    } catch {
+                        invoke.reject(
+                            "Failed to copy file: \(error.localizedDescription)",
+                            code: self.code(for: error))
+                    }
+                }
             }
-            
-            // Get the root view controller using modern API (iOS 15+)
-            // Fallback to deprecated API for older iOS versions
-            var viewController: UIViewController?
-            if #available(iOS 15.0, *) {
-                // Use the first connected window scene's key window
-                viewController = UIApplication.shared.connectedScenes
-                    .compactMap { $0 as? UIWindowScene }
-                    .flatMap { $0.windows }
-                    .first { $0.isKeyWindow }?
-                    .rootViewController
-            } else {
-                // Fallback for older iOS versions
-                viewController = UIApplication.shared.windows.first?.rootViewController
-            }
-            
-            guard let rootViewController = viewController else {
-                invoke.reject("No root view controller available")
+
+            guard let host = Self.topViewController() else {
+                invoke.reject("No root view controller available", code: ErrorCodes.playbackError)
                 return
             }
-            
-            var topController = rootViewController
-            while let presented = topController.presentedViewController {
-                topController = presented
-            }
-            
-            topController.present(picker, animated: true)
+            host.present(picker, animated: true)
         }
     }
-    
-    // MARK: - UIDocumentPickerDelegate
-    
-    public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+
+    public func documentPicker(
+        _ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]
+    ) {
         filePickerCompletion?(urls.first)
     }
-    
+
     public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         filePickerCompletion?(nil)
     }
-    
-    // MARK: - Permission Methods
-    
+
+    // MARK: - Permissions
+
     @objc public func checkPermission(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] checkPermission() CALLED")
-        // iOS doesn't require explicit permission for media file access via document picker
-        // Photo library access would require PHPhotoLibrary authorization
-        NSLog("[MediaEditor]   Media access via document picker - no permission required")
-        invoke.resolve([
-            "granted": true,
-            "canRequest": true
-        ])
+        // Document-picker access needs no authorization on iOS.
+        invoke.resolve(["granted": true, "canRequest": false])
     }
-    
+
     @objc public func requestPermission(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] requestPermission() CALLED")
-        // iOS doesn't require explicit permission for media file access via document picker
-        NSLog("[MediaEditor]   Media access via document picker - no permission required")
+        invoke.resolve(["granted": true, "canRequest": false])
+    }
+
+    // MARK: - Cache Management
+
+    @objc public func cleanupCache(_ invoke: Invoke) throws {
+        let args = try? invoke.parseArgs(CleanupCacheArgs.self)
+        // Same retention semantics as desktop, rather than wiping everything:
+        // a file the caller just picked must survive a cleanup call.
+        let maxAge = TimeInterval(max(args?.maxAgeHours ?? 24, 0) * 3600)
+        let cutoff = Date().addingTimeInterval(-maxAge)
+
+        let directory = cacheDirectory
+        var filesDeleted = 0
+        var bytesFreed: Int64 = 0
+
+        let contents =
+            (try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+
+        for file in contents {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            guard modified < cutoff else { continue }
+
+            let size = fileSize(at: file.path)
+            if (try? FileManager.default.removeItem(at: file)) != nil {
+                filesDeleted += 1
+                bytesFreed += size
+            }
+        }
+
         invoke.resolve([
-            "granted": true,
-            "canRequest": true
+            "success": true,
+            "filesDeleted": filesDeleted,
+            "bytesFreed": bytesFreed,
         ])
     }
-    
-    // MARK: - Cache Management
-    
-    @objc public func cleanupCache(_ invoke: Invoke) throws {
-        NSLog("[MediaEditor] ============================================")
-        NSLog("[MediaEditor] cleanupCache() CALLED")
-        
-        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("media_editor_cache")
-        NSLog("[MediaEditor]   Cache dir: \(cacheDir.path)")
-        
-        var filesDeleted: Int = 0
-        var bytesFreed: UInt64 = 0
-        
-        do {
-            if FileManager.default.fileExists(atPath: cacheDir.path) {
-                let contents = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
-                NSLog("[MediaEditor]   Files in cache: \(contents.count)")
-                
-                for file in contents {
-                    let filePath = cacheDir.appendingPathComponent(file)
-                    
-                    do {
-                        let attributes = try FileManager.default.attributesOfItem(atPath: filePath.path)
-                        if let fileSize = attributes[.size] as? UInt64 {
-                            bytesFreed += fileSize
-                        }
-                        
-                        try FileManager.default.removeItem(at: filePath)
-                        filesDeleted += 1
-                        NSLog("[MediaEditor]   Deleted: \(file)")
-                    } catch {
-                        NSLog("[MediaEditor]   ERROR deleting \(file): \(error.localizedDescription)")
-                    }
-                }
-            } else {
-                NSLog("[MediaEditor]   Cache directory does not exist")
-            }
-            
-            NSLog("[MediaEditor]   Cleanup complete: \(filesDeleted) files, \(bytesFreed) bytes freed")
-            invoke.resolve([
-                "success": true,
-                "filesDeleted": filesDeleted,
-                "bytesFreed": bytesFreed
-            ])
-        } catch {
-            NSLog("[MediaEditor]   ERROR cleaning cache: \(error.localizedDescription)")
-            invoke.resolve([
-                "success": false,
-                "filesDeleted": 0,
-                "bytesFreed": 0
-            ])
-        }
-    }
+}
+
+extension Float {
+    fileprivate var clampedVolume: Float { min(max(self, 0), 1) }
 }
 
 @_cdecl("init_plugin_media_editor")

@@ -19,9 +19,9 @@ pub use error::{Error, Result};
 pub use paths::{cleanup_old_cache, get_media_cache_dir, get_media_output_dir, validate_path};
 
 #[cfg(desktop)]
-use desktop::MediaEditor;
+pub use desktop::MediaEditor;
 #[cfg(mobile)]
-use mobile::MediaEditor;
+pub use mobile::MediaEditor;
 
 /// Extensions to [`tauri::App`], [`tauri::AppHandle`] and [`tauri::Window`] to access the media-toolkit APIs.
 pub trait MediaToolkitExt<R: Runtime> {
@@ -35,13 +35,17 @@ impl<R: Runtime, T: Manager<R>> crate::MediaToolkitExt<R> for T {
 }
 
 /// Initializes the plugin.
-pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::new("media-toolkit")
+///
+/// Reads optional configuration from `plugins.media-toolkit` in
+/// `tauri.conf.json` — see [`Config`].
+pub fn init<R: Runtime>() -> TauriPlugin<R, Option<Config>> {
+    Builder::<R, Option<Config>>::new("media-toolkit")
         .invoke_handler(tauri::generate_handler![
             commands::get_media_info,
             commands::trim,
             commands::convert,
             commands::extract_audio,
+            commands::cancel,
             commands::play,
             commands::pause,
             commands::resume,
@@ -53,6 +57,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::check_permission,
             commands::request_permission,
             commands::cleanup_cache,
+            commands::register_listener,
         ])
         .setup(|app, api| {
             #[cfg(mobile)]

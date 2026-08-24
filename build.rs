@@ -4,6 +4,7 @@ const COMMANDS: &[&str] = &[
     "trim",
     "convert",
     "extract_audio",
+    "cancel",
     "play",
     "pause",
     "resume",
@@ -14,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "check_permission",
     "request_permission",
     "cleanup_cache",
+    "register_listener",
 ];
 
 fn main() {

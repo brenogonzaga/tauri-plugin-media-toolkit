@@ -81,14 +81,18 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
 /// Cleans up old cache files (older than the specified duration).
 ///
 /// This should be called on plugin initialization to prevent cache buildup.
-
-pub fn cleanup_old_cache<R: Runtime>(app: &AppHandle<R>, max_age_hours: u64) -> Result<u64, Error> {
+/// Returns `(files_deleted, bytes_freed)`.
+pub fn cleanup_old_cache<R: Runtime>(
+    app: &AppHandle<R>,
+    max_age_hours: u64,
+) -> Result<(u64, u64), Error> {
     use std::time::{Duration, SystemTime};
 
     let cache_dir = get_media_cache_dir(app)?;
     let max_age = Duration::from_secs(max_age_hours * 3600);
     let now = SystemTime::now();
     let mut deleted_count = 0u64;
+    let mut bytes_freed = 0u64;
 
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
         for entry in entries.flatten() {
@@ -96,8 +100,10 @@ pub fn cleanup_old_cache<R: Runtime>(app: &AppHandle<R>, max_age_hours: u64) -> 
                 if let Ok(modified) = metadata.modified() {
                     if let Ok(age) = now.duration_since(modified) {
                         if age > max_age && metadata.is_file() {
+                            let size = metadata.len();
                             if std::fs::remove_file(entry.path()).is_ok() {
                                 deleted_count += 1;
+                                bytes_freed += size;
                             }
                         }
                     }
@@ -106,5 +112,5 @@ pub fn cleanup_old_cache<R: Runtime>(app: &AppHandle<R>, max_age_hours: u64) -> 
         }
     }
 
-    Ok(deleted_count)
+    Ok((deleted_count, bytes_freed))
 }

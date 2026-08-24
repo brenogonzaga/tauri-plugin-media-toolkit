@@ -1,236 +1,192 @@
 # Tauri Plugin Media Toolkit
 
-Cross-platform media processing for Tauri 2.x. Desktop operations use FFmpeg via native platform codecs; mobile delegates to `AVFoundation` (iOS) and `MediaCodec` (Android).
+[![Crates.io](https://img.shields.io/crates/v/tauri-plugin-media-toolkit?style=flat-square&color=blue&logo=rust)](https://crates.io/crates/tauri-plugin-media-toolkit)
+[![npm](https://img.shields.io/npm/v/tauri-plugin-media-toolkit-api?style=flat-square&color=red&logo=npm)](https://www.npmjs.com/package/tauri-plugin-media-toolkit-api)
+[![Documentation](https://img.shields.io/docsrs/tauri-plugin-media-toolkit?style=flat-square&logo=docs.rs)](https://docs.rs/tauri-plugin-media-toolkit)
+[![Tauri 2.0](https://img.shields.io/badge/Tauri-2.x-24C8D8?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](./LICENSE)
 
-## Platform Matrix
+Cross-platform media toolkit for Tauri 2.x to inspect metadata, trim media (with lossless stream copy), convert formats, extract audio tracks, and control native playback.
 
-| Feature       | Windows | macOS | Linux | iOS  | Android |
-| ------------- | ------- | ----- | ----- | ---- | ------- |
-| Media Info    | ✅      | ✅    | ✅    | ✅   | ✅      |
-| Trim          | ✅      | ✅    | ✅    | ✅   | ✅      |
-| Convert       | ✅      | ✅    | ✅    | ⚠️ * | ✅      |
-| Extract Audio | ✅      | ✅    | ✅    | ✅   | ✅      |
-| Playback      | ✅      | ✅    | ✅    | ✅   | ✅      |
-| Progress Events | ✅    | ✅    | ✅    | ⚠️ * | ✅     |
-| File Picker   | —       | —     | —     | —    | ✅      |
+---
 
-*iOS does not support WebM or OGG. Use MP4/M4A/AAC for full cross-platform compatibility.
+## 📑 Table of Contents
 
-## Installation
+- [Features](#-features)
+- [Platform Matrix](#-platform-matrix)
+- [Installation](#-installation)
+- [Setup](#-setup)
+- [Usage](#-usage)
+- [API Reference](#-api-reference)
+- [Troubleshooting](#-troubleshooting)
+- [Used By](#-used-by)
+- [License](#-license)
 
-### Rust
+---
 
-```toml
-[dependencies]
-tauri-plugin-media-toolkit = "0.1"
-```
+## ✨ Features
 
-### TypeScript
+- 🔍 **Media Info**: Retrieve duration, resolution, codecs, bitrates, sample rates, and stream counts.
+- ✂️ **Lossless Trimming**: Fast video and audio cutting via stream copy (`preserveQuality: true`) without re-encoding.
+- 🔄 **Format Conversion**: Convert between MP4, WebM, MP3, WAV, AAC, M4A, FLAC, and OGG.
+- 🎵 **Audio Extraction**: Strip audio tracks directly from video files.
+- 📊 **Progress Events**: Track operation progress percentages in real time.
+- 🔊 **Native Playback**: Play, pause, resume, stop, seek, and volume control.
+- 📂 **Android File Picker**: Native picker that safely caches media files into the application sandbox.
+
+---
+
+## 📊 Platform Matrix
+
+| Feature | Windows | macOS | Linux | iOS | Android |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Engine** | FFmpeg / Native | FFmpeg / Native | FFmpeg | `AVFoundation` | `MediaCodec` / SAF |
+| **Media Info** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Lossless Trim** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Format Conversion** | ✅ | ✅ | ✅ | ⚠️ *(No WebM/OGG)* | ✅ |
+| **Extract Audio** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Playback & Seek** | ⚠️ *(No pause/resume)* | ✅ | ✅ | ✅ | ✅ |
+| **Progress Events** | ✅ | ✅ | ✅ | ⚠️ *(Batch)* | ✅ |
+| **Native SAF Picker**| — | — | — | — | ✅ |
+
+---
+
+## 📦 Installation
 
 ```bash
+# Rust
+cargo add tauri-plugin-media-toolkit
+
+# JavaScript / TypeScript
 npm install tauri-plugin-media-toolkit-api
+# or: pnpm add / yarn add / bun add tauri-plugin-media-toolkit-api
 ```
 
-## Setup
+---
+
+## ⚙️ Setup
+
+### 1. Register Plugin in Rust
 
 ```rust
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_media_toolkit::init())
         .run(tauri::generate_context!())
-        .unwrap();
+        .expect("error while running tauri application");
 }
 ```
 
-### Permissions
+### 2. Configure Capabilities
 
-```json
-{ "permissions": ["media-toolkit:default"] }
-```
-
-Granular:
+Add the plugin permission to `src-tauri/capabilities/default.json`:
 
 ```json
 {
   "permissions": [
-    "media-toolkit:allow-get-media-info",
-    "media-toolkit:allow-trim",
-    "media-toolkit:allow-convert",
-    "media-toolkit:allow-extract-audio",
-    "media-toolkit:allow-play",
-    "media-toolkit:allow-pause",
-    "media-toolkit:allow-resume",
-    "media-toolkit:allow-stop",
-    "media-toolkit:allow-seek",
-    "media-toolkit:allow-get-playback-status",
-    "media-toolkit:allow-set-volume",
-    "media-toolkit:allow-check-permission",
-    "media-toolkit:allow-request-permission",
-    "media-toolkit:allow-cleanup-cache",
-    "media-toolkit:allow-select-media-file"
+    "core:default",
+    "media-toolkit:default"
   ]
 }
 ```
 
-### Platform Setup
+### 3. iOS Setup (Info.plist)
 
-**Android** — `AndroidManifest.xml`:
-
-```xml
-<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-```
-
-**iOS** — `Info.plist`:
+Add media library description to `src-tauri/Info.plist` (or under `bundle.iOS.infoPlist` in `tauri.conf.json`):
 
 ```xml
 <key>NSAppleMusicUsageDescription</key>
-<string>Needed to play audio files.</string>
+<string>This app requires access to process and play local media files.</string>
 ```
 
-**Linux** — FFmpeg must be installed:
+> [!NOTE]
+> Android storage permissions are merged automatically by the plugin during build.
 
-```bash
-sudo apt install ffmpeg          # Debian/Ubuntu
-sudo dnf install ffmpeg          # Fedora
-sudo pacman -S ffmpeg            # Arch
-```
+---
 
-## Usage
-
-### Media info
-
-```typescript
-import { getMediaInfo } from "tauri-plugin-media-toolkit-api";
-
-const info = await getMediaInfo("/path/to/video.mp4");
-// { mediaType, durationMs, width, height, audioCodec, videoCodec, sampleRate, channels, ... }
-```
-
-### Trim
-
-```typescript
-import { trim } from "tauri-plugin-media-toolkit-api";
-
-const result = await trim({
-  inputPath: "/path/to/video.mp4",
-  outputPath: "/path/to/trimmed",  // extension appended automatically
-  startMs: 10000,
-  endMs: 30000,
-  preserveQuality: true,  // stream copy — no re-encoding, much faster
-});
-```
-
-### Convert
-
-```typescript
-import { convert } from "tauri-plugin-media-toolkit-api";
-
-await convert({
-  inputPath: "/path/to/video.webm",
-  outputPath: "/path/to/converted",
-  format: "mp4",
-  videoQuality: "high",
-});
-```
-
-### Extract audio
-
-```typescript
-import { extractAudio } from "tauri-plugin-media-toolkit-api";
-
-await extractAudio({
-  inputPath: "/path/to/video.mp4",
-  outputPath: "/path/to/audio",
-  format: "mp3",
-  audioQuality: "high",
-});
-```
-
-### Playback
+## 💻 Usage
 
 ```typescript
 import {
-  play, pause, resume, stop, seek, setVolume, getPlaybackStatus
+  getMediaInfo,
+  trim,
+  convert,
+  extractAudio,
+  play,
+  onProgress,
 } from "tauri-plugin-media-toolkit-api";
 
-await play({ filePath: "/path/to/audio.mp3", volume: 0.8 });
+// 1. Get media information
+const info = await getMediaInfo("/path/to/video.mp4");
+console.log(`${info.durationMs}ms, ${info.width}x${info.height}`);
 
-const status = await getPlaybackStatus();
-// { isPlaying, isPaused, currentPositionMs, durationMs, volume }
-
-await seek({ positionMs: 30000 });
-await setVolume(0.5);
-await stop();
-```
-
-### Progress events
-
-```typescript
-import { onProgress } from "tauri-plugin-media-toolkit-api";
-
-const unlisten = await onProgress(e => {
-  console.log(`${e.operation}: ${e.progress}%`);
+// 2. Fast lossless trim (stream copy)
+const trimmed = await trim({
+  inputPath: "/path/to/video.mp4",
+  outputPath: "/path/to/trimmed_video",
+  startMs: 10000,
+  endMs: 30000,
+  preserveQuality: true, // skips re-encoding for speed
 });
 
-await convert({ inputPath, outputPath, format: "webm" });
+// 3. Convert format with progress monitoring
+const unlisten = await onProgress((e) => console.log(`${e.progress}%`));
+await convert({
+  inputPath: "/path/to/input.webm",
+  outputPath: "/path/to/output",
+  format: "mp4",
+  videoQuality: "high",
+});
 unlisten();
+
+// 4. Extract audio track
+await extractAudio({
+  inputPath: "/path/to/video.mp4",
+  outputPath: "/path/to/soundtrack",
+  format: "mp3",
+  audioQuality: "high",
+});
+
+// 5. Play audio/video
+await play({ filePath: "/path/to/soundtrack.mp3", volume: 0.8 });
 ```
 
-## API Reference
+---
 
-### Processing
+## 📚 API Reference
 
-- `getMediaInfo(path)` → `MediaInfo`
-- `trim(config)` → `OperationResult`
-- `convert(config)` → `OperationResult`
-- `extractAudio(config)` → `OperationResult`
+| Function | Parameters | Return Type | Description |
+| :--- | :--- | :--- | :--- |
+| `getMediaInfo(path)` | `string` | `Promise<MediaInfo>` | Parses media file and returns metadata. |
+| `trim(config)` | `TrimConfig` | `Promise<OperationResult>` | Trims media between start and end timestamps. |
+| `convert(config)` | `ConvertConfig` | `Promise<OperationResult>` | Transcodes media to target format. |
+| `extractAudio(config)` | `ExtractAudioConfig`| `Promise<OperationResult>` | Extracts audio track from video container. |
+| `play(config)` | `PlayConfig` | `Promise<void>` | Plays media file. |
+| `pause()` / `resume()` / `stop()`| *none* | `Promise<void>` | Controls playback lifecycle. |
+| `seek(config)` | `SeekConfig` | `Promise<void>` | Seeks to millisecond position. |
+| `setVolume(volume)` | `number` | `Promise<void>` | Adjusts volume (`0.0` to `1.0`). |
+| `getPlaybackStatus()` | *none* | `Promise<PlaybackStatus>` | Returns current position, volume, and playback state. |
+| `selectMediaFile()` | *none* | `Promise<FileSelectionResult>`| Opens native file picker (*Android only*). |
+| `onProgress(handler)` | `Function` | `Promise<UnlistenFn>` | Subscribes to realtime operation progress updates. |
+| `cleanupCache()` | *none* | `Promise<CleanupResult>` | Deletes temporary media files from cache. |
 
-### Playback
+---
 
-- `play({ filePath, volume? })` / `pause()` / `resume()` / `stop()`
-- `seek({ positionMs })` / `setVolume(0.0–1.0)`
-- `getPlaybackStatus()` → `{ isPlaying, isPaused, currentPositionMs, durationMs, volume }`
+## 🛠️ Troubleshooting
 
-### Utility
+- **iOS Unsupported Format**: iOS `AVFoundation` does not decode WebM or OGG natively. Use MP4 for video and M4A/AAC for audio.
+- **Slow Trimming**: Set `preserveQuality: true` to enable stream copy without re-encoding.
+- **Linux Dependency**: Ensure FFmpeg is installed (`sudo apt install ffmpeg`).
+- **Desktop playback backend**: desktop plays media via `ffplay` (bundled with FFmpeg), not a proper in-process player. `pause()`/`resume()` suspend/resume the process (`SIGSTOP`/`SIGCONT`) and only work on macOS/Linux — Windows has no equivalent primitive, so they return `NotImplemented` there. `seek()` and `setVolume()` restart `ffplay` at the new position/volume, which always resumes playback even if it was paused.
 
-- `selectMediaFile()` — Android only: opens native file picker and copies to cache
-- `checkPermission()` / `requestPermission()` → `{ granted, canRequest }`
-- `cleanupCache()` → `CleanupResult`
-- `onProgress(handler)` → `UnlistenFn`
-- `parseErrorType(error)` → `MediaEditorErrorType`
+---
 
-### Quality Presets
+## 🌍 Used By
 
-**Audio:** `low` (96 kbps) · `medium` (192 kbps) · `high` (320 kbps) · `lossless`
+See [USED_BY.md](./USED_BY.md) for projects and organizations using this plugin in production.
 
-**Video:** `low` (480p) · `medium` (720p) · `high` (1080p) · `original`
+---
 
-**Formats:** MP3, MP4, WAV, AAC, M4A, WebM, OGG, FLAC *(WebM/OGG not available on iOS)*
+## 📄 License
 
-## Troubleshooting
-
-**iOS "Unsupported format"** — iOS has no native WebM or OGG decoder. Use MP4 for video and M4A/AAC for audio.
-
-**Android file access fails** — files from external storage need to be copied into the app sandbox first. Use `selectMediaFile()` which handles this automatically.
-
-**Trim is slow** — if input and output formats match, set `preserveQuality: true` to use stream copy and skip re-encoding. For large files this is the difference between seconds and minutes.
-
-**Linux operations fail** — verify FFmpeg is installed and on `$PATH`. Some distributions split codecs into separate packages (`libavcodec-extra` on Ubuntu).
-
-## Version Compatibility
-
-| Component   | Minimum        |
-| ----------- | -------------- |
-| Tauri       | 2.9            |
-| Rust        | 1.77           |
-| Android SDK | 24 (Android 7) |
-| iOS         | 14.0           |
-
-## Used By
-
-See [USED_BY.md](./USED_BY.md) for projects using this plugin in production.
-
-## License
-
-MIT
+MIT © [Breno Gonzaga](https://github.com/brenogonzaga)

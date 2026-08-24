@@ -98,46 +98,48 @@ unlisten();
 
 ### Error Handling Pattern
 
-Structured error handling with type detection:
+Every rejection is `{ code, message }` with a stable, cross-platform `code`:
 
 ```typescript
+import { isMediaToolkitError } from "tauri-plugin-media-toolkit-api";
+
 try {
   await trim(config);
 } catch (error) {
-  const errorType = parseErrorType(String(error));
+  if (!isMediaToolkitError(error)) throw error;
 
-  switch (errorType) {
-    case "FileNotFound":
+  switch (error.code) {
+    case "FILE_NOT_FOUND":
       showError("File does not exist");
       break;
-    case "PermissionDenied":
+    case "PERMISSION_DENIED":
       await requestPermission();
       break;
-    case "InsufficientStorage":
+    case "INSUFFICIENT_STORAGE":
       await cleanupCache();
       showError("Not enough storage space");
       break;
-    case "UnsupportedFormat":
+    case "UNSUPPORTED_FORMAT":
       showError("Format not supported on this platform");
       break;
+    case "CANCELLED":
+      break; // the user asked for it
     default:
-      showError(`Operation failed: ${error}`);
+      showError(`${error.message} (${error.code})`);
   }
 }
 ```
 
-### Android File Selection
-
-Native file picker integration (Android only):
+### Platform-Aware File Selection
 
 ```typescript
-// Android: Use native picker
+// Android/iOS: Use the plugin's native picker
 const result = await selectMediaFile();
 if (result.success) {
   setFilePath(result.filePath);
 }
 
-// Desktop/iOS: Use Tauri dialog
+// Desktop: Use the Tauri dialog plugin
 import { open } from "@tauri-apps/plugin-dialog";
 const selected = await open({
   multiple: false,
