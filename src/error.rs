@@ -162,7 +162,11 @@ mod tests {
         ];
         let codes: Vec<&str> = variants.iter().map(|error| error.code()).collect();
         let unique: std::collections::HashSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len(), "duplicate error code in {codes:?}");
+        assert_eq!(
+            unique.len(),
+            codes.len(),
+            "duplicate error code in {codes:?}"
+        );
     }
 
     #[test]

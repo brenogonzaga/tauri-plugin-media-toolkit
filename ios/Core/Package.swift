@@ -7,7 +7,7 @@ import PackageDescription
 /// macOS, without a simulator and without the Tauri runtime.
 let package = Package(
     name: "MediaToolkitCore",
-    platforms: [.macOS(.v10_13), .iOS(.v13)],
+    platforms: [.macOS(.v10_13), .iOS(.v14)],
     products: [
         .library(name: "MediaToolkitCore", targets: ["MediaToolkitCore"])
     ],

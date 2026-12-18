@@ -105,7 +105,7 @@ pub enum VideoQuality {
 pub struct TrimConfig {
     /// Input file path
     pub input_path: String,
-    /// Output file path (without extension)
+    /// Output file path; the extension is added unless already there
     pub output_path: String,
     /// Start time in milliseconds
     pub start_ms: u64,
@@ -117,7 +117,7 @@ pub struct TrimConfig {
     pub audio_quality: Option<AudioQuality>,
     /// Video quality (for video output)
     pub video_quality: Option<VideoQuality>,
-    /// Whether to preserve original quality (no re-encoding)
+    /// Whether to copy the streams instead of re-encoding them
     #[serde(default)]
     pub preserve_quality: bool,
 }
@@ -128,7 +128,7 @@ pub struct TrimConfig {
 pub struct ConvertConfig {
     /// Input file path
     pub input_path: String,
-    /// Output file path (without extension)
+    /// Output file path; the extension is added unless already there
     pub output_path: String,
     /// Output format
     pub format: OutputFormat,
@@ -144,7 +144,7 @@ pub struct ConvertConfig {
 pub struct ExtractAudioConfig {
     /// Input video file path
     pub input_path: String,
-    /// Output audio file path (without extension)
+    /// Output audio file path; the extension is added unless already there
     pub output_path: String,
     /// Output format
     pub format: OutputFormat,
@@ -171,22 +171,31 @@ pub struct MediaInfo {
     /// Whether the file has video stream
     pub has_video: bool,
     /// Audio codec (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
     /// Video codec (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<String>,
     /// Audio sample rate (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     /// Audio channels (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<u32>,
     /// Audio bitrate in bps (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_bitrate: Option<u32>,
     /// Video width (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     /// Video height (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     /// Video frame rate (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<f64>,
     /// Video bitrate in bps (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_bitrate: Option<u32>,
 }
 
@@ -202,16 +211,12 @@ pub struct OperationResult {
     pub duration_ms: u64,
     /// File size in bytes
     pub file_size: u64,
-    /// Warning message (e.g., format conversion on iOS)
+    /// Set when the output is not quite what was asked for, saying how
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
 
 /// Playback status.
-///
-/// Shape matches what the iOS/Android native plugins already send over the
-/// mobile bridge (`isPlaying`/`isPaused`/`currentPositionMs`) — desktop must
-/// mirror it exactly, since `mobile.rs` deserializes the native JSON straight
-/// into this struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackStatus {
@@ -226,6 +231,7 @@ pub struct PlaybackStatus {
     /// Current volume (0.0 to 1.0)
     pub volume: f32,
     /// Currently playing file
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
 }
 
@@ -237,7 +243,7 @@ pub struct PlayConfig {
     pub file_path: String,
     /// Start position in milliseconds (optional)
     pub start_ms: Option<u64>,
-    /// Volume (0.0 to 1.0, default 1.0)
+    /// Volume (0.0 to 1.0, defaults to the last one used)
     pub volume: Option<f32>,
     /// Whether to loop
     #[serde(default)]
@@ -252,13 +258,13 @@ pub struct SeekConfig {
     pub position_ms: u64,
 }
 
-/// File selection result (Android only)
+/// File selection result (iOS and Android)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSelectionResult {
     /// Whether the selection succeeded
     pub success: bool,
-    /// Path to the selected file (copied to cache on Android)
+    /// Path of the app's own copy of the selected file
     pub file_path: String,
 }
 
@@ -273,7 +279,6 @@ pub struct PermissionResponse {
 }
 
 /// Progress update emitted during trim/convert/extractAudio.
-/// Mirrors the payload the iOS/Android plugins send over the relay channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressEvent {
@@ -291,7 +296,8 @@ pub struct ProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackEndedEvent {
-    /// The file that just finished playing, if it was still tracked.
+    /// The file that just finished playing.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
 }
 
@@ -474,5 +480,18 @@ mod tests {
         assert!(status.is_playing);
         assert_eq!(status.current_position_ms, 1500);
         assert!(status.file_path.is_none());
+    }
+
+    #[test]
+    fn missing_values_are_left_out_rather_than_null() {
+        let result = OperationResult {
+            success: true,
+            output_path: "/tmp/out.m4a".into(),
+            duration_ms: 1,
+            file_size: 1,
+            warning: None,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json.get("warning").is_none(), "{json}");
     }
 }

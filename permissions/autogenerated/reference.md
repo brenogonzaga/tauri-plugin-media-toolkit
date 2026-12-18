@@ -20,7 +20,6 @@ Default permissions for the Media Toolkit plugin - allows all media operations (
 - `allow-check-permission`
 - `allow-request-permission`
 - `allow-cleanup-cache`
-- `allow-register-listener`
 
 ## Permission Table
 
@@ -261,32 +260,6 @@ Enables the play command without any pre-configured scope.
 <td>
 
 Denies the play command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`media-toolkit:allow-register-listener`
-
-</td>
-<td>
-
-Enables the register_listener command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`media-toolkit:deny-register-listener`
-
-</td>
-<td>
-
-Denies the register_listener command without any pre-configured scope.
 
 </td>
 </tr>

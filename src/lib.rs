@@ -14,6 +14,7 @@ mod commands;
 mod error;
 mod models;
 mod paths;
+mod scope;
 
 pub use error::{Error, Result};
 pub use paths::{cleanup_old_cache, get_media_cache_dir, get_media_output_dir, validate_path};
@@ -57,7 +58,6 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Option<Config>> {
             commands::check_permission,
             commands::request_permission,
             commands::cleanup_cache,
-            commands::register_listener,
         ])
         .setup(|app, api| {
             #[cfg(mobile)]
@@ -66,6 +66,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Option<Config>> {
             let media_editor = desktop::init(app, api)?;
             app.manage(media_editor);
             Ok(())
+        })
+        .on_event(|_app, _event| {
+            #[cfg(desktop)]
+            if let tauri::RunEvent::Exit = _event {
+                _app.media_toolkit().shutdown();
+            }
         })
         .build()
 }

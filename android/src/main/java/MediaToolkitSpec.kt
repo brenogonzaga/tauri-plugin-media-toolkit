@@ -1,6 +1,8 @@
 package com.media_editor
 
 import android.media.MediaMuxer
+import java.io.FileNotFoundException
+import java.io.IOException
 
 /**
  * Error codes shared with the desktop implementation, so a single `catch` in
@@ -15,27 +17,37 @@ object ErrorCodes {
     const val UNSUPPORTED_CODEC = "UNSUPPORTED_CODEC"
     const val INVALID_TIME_RANGE = "INVALID_TIME_RANGE"
     const val UNSUPPORTED_FORMAT = "UNSUPPORTED_FORMAT"
-    const val PLAYBACK_ERROR = "PLAYBACK_ERROR"
     const val EXPORT_FAILED = "EXPORT_FAILED"
     const val NO_AUDIO_TRACK = "NO_AUDIO_TRACK"
-    const val NO_VIDEO_TRACK = "NO_VIDEO_TRACK"
     const val NO_MEDIA_LOADED = "NO_MEDIA_LOADED"
-    const val INVALID_PATH = "INVALID_PATH"
+    const val CANCELLED = "CANCELLED"
     const val IO_ERROR = "IO_ERROR"
+
+    fun of(error: Throwable): String = when {
+        error is MediaToolkitException -> error.code
+        error is SecurityException -> PERMISSION_DENIED
+        error is IOException && error.mentions("EACCES", "EPERM", "EROFS") -> PERMISSION_DENIED
+        error is IOException && error.mentions("ENOSPC", "No space left") -> INSUFFICIENT_STORAGE
+        error is FileNotFoundException -> FILE_NOT_FOUND
+        error is IOException -> IO_ERROR
+        else -> EXPORT_FAILED
+    }
+
+    private fun Throwable.mentions(vararg causes: String) =
+        causes.any { message.orEmpty().contains(it, ignoreCase = true) }
 }
 
+/** A failure that already knows the code the frontend matches on. */
+class MediaToolkitException(val code: String, message: String) : Exception(message)
+
 /**
- * Which containers `MediaMuxer` can actually write, and which codecs each of
- * them accepts.
+ * Which containers `MediaMuxer` can write, and which codecs each accepts.
  *
- * The plugin remuxes rather than transcodes on Android, so asking for a target
- * the muxer cannot hold has to be an error. Writing an MPEG-4 container to a
- * file named `.mp3` — which is what the unchecked `else -> MUXER_OUTPUT_MPEG_4`
- * fallback used to do — produces a file no player can open while reporting
- * `success: true`.
+ * The plugin remuxes rather than transcodes on Android, so a target the muxer
+ * cannot hold is an error: an MPEG-4 stream in a file named `.mp3` opens in
+ * nothing.
  */
 object ContainerSupport {
-    /** Formats that map onto a real `MediaMuxer` output, keyed by extension. */
     private val MUXERS: Map<String, Int> = mapOf(
         "mp4" to MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
         "m4v" to MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
@@ -45,11 +57,6 @@ object ContainerSupport {
         "3gp" to MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP
     )
 
-    /**
-     * Codecs each container can carry. A remux only rewrites the container, so
-     * an input codec outside this set has to be rejected instead of written
-     * into a file that will not decode.
-     */
     private val MPEG4_CODECS = setOf(
         "video/avc", "video/hevc", "video/mp4v-es", "video/3gpp", "video/dolby-vision",
         "audio/mp4a-latm", "audio/3gpp", "audio/amr-wb", "audio/ac3", "audio/eac3"
@@ -65,104 +72,102 @@ object ContainerSupport {
         "audio/3gpp", "audio/amr-wb", "audio/mp4a-latm"
     )
 
-    /** Extensions the plugin can produce on Android, for error messages. */
-    val SUPPORTED_EXTENSIONS: List<String> = MUXERS.keys.sorted()
+    /** The `MediaMuxer.OutputFormat` for a requested extension. */
+    fun muxerFor(format: String): Int = MUXERS[format.normalized()]
+        ?: throw MediaToolkitException(
+            ErrorCodes.UNSUPPORTED_FORMAT,
+            "Android cannot write '$format': it rewrites containers without re-encoding. " +
+                "Supported here: ${MUXERS.keys.sorted().joinToString(", ")}"
+        )
 
-    /**
-     * The `MediaMuxer.OutputFormat` for a requested extension, or `null` when
-     * Android cannot write that container at all (mp3, wav, flac, ogg, aiff,
-     * caf — all of which would need an encoder the platform does not ship).
-     */
-    fun muxerFormat(format: String?): Int? =
-        MUXERS[format?.trim()?.removePrefix(".")?.lowercase()]
+    /** Whether the format holds sound alone, whatever else the source has. */
+    fun isAudioOnly(format: String): Boolean = format.normalized() == "m4a"
 
     /** Whether `mime` can be copied into `muxerFormat` untouched. */
-    fun accepts(muxerFormat: Int, mime: String): Boolean {
-        val normalized = mime.lowercase()
-        return when (muxerFormat) {
-            MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM -> normalized in WEBM_CODECS
-            MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP -> normalized in THREEGPP_CODECS
-            else -> normalized in MPEG4_CODECS
-        }
+    fun accepts(muxerFormat: Int, mime: String): Boolean = mime.lowercase() in when (muxerFormat) {
+        MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM -> WEBM_CODECS
+        MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP -> THREEGPP_CODECS
+        else -> MPEG4_CODECS
     }
+
+    private fun String.normalized() = trim().removePrefix(".").lowercase()
 }
 
-/** Derives the on-disk output path from the caller's `outputPath`. */
+/** The codec names ffmpeg uses, which is what the desktop side reports. */
+object CodecNames {
+    private val NAMES = mapOf(
+        "video/avc" to "h264",
+        "video/3gpp" to "h263",
+        "video/mp4v-es" to "mpeg4",
+        "video/x-vnd.on2.vp8" to "vp8",
+        "video/x-vnd.on2.vp9" to "vp9",
+        "video/av01" to "av1",
+        "audio/mp4a-latm" to "aac",
+        "audio/mpeg" to "mp3",
+        "audio/raw" to "pcm",
+        "audio/3gpp" to "amr_nb",
+        "audio/amr-wb" to "amr_wb"
+    )
+
+    fun of(mime: String): String = NAMES[mime.lowercase()] ?: mime.substringAfter('/')
+}
+
+/** Names for the files the plugin writes. */
 object OutputNaming {
     /**
-     * Appends the format's extension unless the caller already wrote it.
-     *
-     * The comparison is case-insensitive and only ever looks at a real trailing
-     * extension, so `take.1` gains `.mp4` while `clip.MP4` is left alone.
+     * Appends the format's extension unless the caller already wrote it, so
+     * `take.1` gains `.mp4` while `clip.MP4` is left alone.
      */
     fun withExtension(outputPath: String, format: String): String {
-        val ext = format.trim().removePrefix(".").lowercase()
-        val current = outputPath.substringAfterLast('.', "")
-        return if (current.lowercase() == ext && outputPath.contains('.')) {
+        val extension = format.trim().removePrefix(".").lowercase()
+        return if (outputPath.endsWith(".$extension", ignoreCase = true)) {
             outputPath
         } else {
-            "$outputPath.$ext"
+            "$outputPath.$extension"
         }
     }
 
-    /**
-     * A cache file name that is unique per source URI.
-     *
-     * Using the display name alone made two different files with the same name
-     * overwrite each other in the cache.
-     */
-    fun cacheName(uri: String, displayName: String?): String {
-        val safe = (displayName ?: "media")
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .takeIf { it.isNotBlank() } ?: "media"
-        val digest = Integer.toHexString(uri.hashCode())
-        val base = safe.substringBeforeLast('.', safe)
-        val ext = safe.substringAfterLast('.', "")
-        return if (ext.isEmpty()) "${base}_$digest" else "${base}_$digest.$ext"
+    /** What a file is called while it is being written. */
+    fun partial(name: String): String = ".partial-$name"
+
+    /** A cache file name that is unique per document [version], not per display name. */
+    fun cached(version: String, displayName: String?): String {
+        val name = displayName.orEmpty().replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "media" }
+        val digest = Integer.toHexString(version.hashCode())
+        val extension = name.substringAfterLast('.', "")
+        return if (extension.isEmpty()) {
+            "${name}_$digest"
+        } else {
+            "${name.substringBeforeLast('.')}_$digest.$extension"
+        }
     }
 }
 
-/** Progress percentage for a remux pass. */
 object Progress {
     /**
-     * @param sampleTimeUs presentation time of the sample just written
-     * @param startUs first timestamp included in the output
-     * @param totalUs length of the output
-     */
-    fun percent(sampleTimeUs: Long, startUs: Long, totalUs: Long): Int {
-        if (totalUs <= 0) return 0
-        val done = (sampleTimeUs - startUs).coerceAtLeast(0L)
-        return ((done * 100) / totalUs).coerceIn(0L, 100L).toInt()
-    }
-
-    /**
-     * Progress across a multi-track remux.
+     * Percentage of a remux pass, which only reaches 100 once it is finished.
      *
-     * Tracks are copied one after another, so reporting each track's own
-     * percentage made the caller's progress bar run 0->100 once per track and
-     * jump backwards in between.
+     * @param timeUs presentation time of the sample just written
+     * @param startUs first timestamp included in the output
+     * @param spanUs length of the output
      */
-    fun overall(trackIndex: Int, trackCount: Int, trackPercent: Int): Int {
-        if (trackCount <= 1) return trackPercent.coerceIn(0, 100)
-        val index = trackIndex.coerceIn(0, trackCount - 1)
-        return ((index * 100 + trackPercent.coerceIn(0, 100)) / trackCount).coerceIn(0, 100)
-    }
+    fun percent(timeUs: Long, startUs: Long, spanUs: Long): Int =
+        if (spanUs <= 0) 0 else ((timeUs - startUs) * 100 / spanUs).coerceIn(0L, 99L).toInt()
 }
 
-/** Validation of the caller's requested time range. */
 object TimeRange {
     /**
-     * Returns null when the range is usable, or the reason it is not.
-     *
-     * `durationMs <= 0` means the duration could not be read, in which case the
-     * end bound is not enforced rather than rejecting every call.
+     * Rejects an unusable range. An unknown duration (`<= 0`) does not enforce
+     * the end bound, rather than refusing every call.
      */
-    fun reject(startMs: Long, endMs: Long, durationMs: Long): String? = when {
-        startMs < 0 -> "Invalid start time: cannot be negative"
-        endMs < 0 -> "Invalid end time: cannot be negative"
-        startMs >= endMs -> "Invalid time range: start ${startMs}ms must be less than end ${endMs}ms"
-        durationMs > 0 && endMs > durationMs ->
-            "Invalid end time: ${endMs}ms exceeds the file duration of ${durationMs}ms"
-        else -> null
+    fun check(startMs: Long, endMs: Long, durationMs: Long) {
+        val reason = when {
+            startMs < 0 || endMs < 0 -> "times cannot be negative"
+            startMs >= endMs -> "start ${startMs}ms must be less than end ${endMs}ms"
+            durationMs in 1 until endMs ->
+                "end ${endMs}ms exceeds the file duration of ${durationMs}ms"
+            else -> return
+        }
+        throw MediaToolkitException(ErrorCodes.INVALID_TIME_RANGE, "Invalid time range: $reason")
     }
 }

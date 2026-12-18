@@ -403,18 +403,6 @@
           "markdownDescription": "Denies the play command without any pre-configured scope."
         },
         {
-          "description": "Enables the register_listener command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-register-listener",
-          "markdownDescription": "Enables the register_listener command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the register_listener command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-register-listener",
-          "markdownDescription": "Denies the register_listener command without any pre-configured scope."
-        },
-        {
           "description": "Enables the request_permission command without any pre-configured scope.",
           "type": "string",
           "const": "allow-request-permission",
@@ -499,10 +487,10 @@
           "markdownDescription": "Denies the trim command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the Media Toolkit plugin - allows all media operations (editing, playback, analysis)\n#### This default permission set includes:\n\n- `allow-select-media-file`\n- `allow-get-media-info`\n- `allow-trim`\n- `allow-convert`\n- `allow-extract-audio`\n- `allow-cancel`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek`\n- `allow-get-playback-status`\n- `allow-set-volume`\n- `allow-check-permission`\n- `allow-request-permission`\n- `allow-cleanup-cache`\n- `allow-register-listener`",
+          "description": "Default permissions for the Media Toolkit plugin - allows all media operations (editing, playback, analysis)\n#### This default permission set includes:\n\n- `allow-select-media-file`\n- `allow-get-media-info`\n- `allow-trim`\n- `allow-convert`\n- `allow-extract-audio`\n- `allow-cancel`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek`\n- `allow-get-playback-status`\n- `allow-set-volume`\n- `allow-check-permission`\n- `allow-request-permission`\n- `allow-cleanup-cache`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the Media Toolkit plugin - allows all media operations (editing, playback, analysis)\n#### This default permission set includes:\n\n- `allow-select-media-file`\n- `allow-get-media-info`\n- `allow-trim`\n- `allow-convert`\n- `allow-extract-audio`\n- `allow-cancel`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek`\n- `allow-get-playback-status`\n- `allow-set-volume`\n- `allow-check-permission`\n- `allow-request-permission`\n- `allow-cleanup-cache`\n- `allow-register-listener`"
+          "markdownDescription": "Default permissions for the Media Toolkit plugin - allows all media operations (editing, playback, analysis)\n#### This default permission set includes:\n\n- `allow-select-media-file`\n- `allow-get-media-info`\n- `allow-trim`\n- `allow-convert`\n- `allow-extract-audio`\n- `allow-cancel`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek`\n- `allow-get-playback-status`\n- `allow-set-volume`\n- `allow-check-permission`\n- `allow-request-permission`\n- `allow-cleanup-cache`"
         }
       ]
     }

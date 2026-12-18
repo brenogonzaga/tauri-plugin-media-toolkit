@@ -19,5 +19,4 @@ permissions = [
     "allow-check-permission",
     "allow-request-permission",
     "allow-cleanup-cache",
-    "allow-register-listener",
 ]

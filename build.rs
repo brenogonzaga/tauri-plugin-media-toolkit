@@ -15,7 +15,6 @@ const COMMANDS: &[&str] = &[
     "check_permission",
     "request_permission",
     "cleanup_cache",
-    "register_listener",
 ];
 
 fn main() {

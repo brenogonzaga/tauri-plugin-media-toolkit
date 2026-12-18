@@ -1,24 +1,34 @@
-use std::sync::{Mutex, MutexGuard};
-
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
 use tauri::{
-    ipc::Channel,
+    ipc::{Channel, InvokeResponseBody},
     plugin::{PluginApi, PluginHandle},
     AppHandle, Emitter, Runtime,
 };
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::models::*;
+use crate::paths::{
+    cleanup_old_cache, get_media_cache_dir, mobile_output_path, DEFAULT_CACHE_MAX_AGE_HOURS,
+};
+use crate::scope::WriteScope;
 
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_media_editor);
 
-/// Locks a mutex without turning a poisoned lock into a panic.
-fn lock<'a, T>(mutex: &'a Mutex<T>, what: &str) -> Result<MutexGuard<'a, T>> {
-    mutex.lock().map_err(|_| {
-        Error::PlaybackError(format!(
-            "{what} state was left inconsistent by an earlier failure; restart the operation"
-        ))
-    })
+/// Access to the media-toolkit APIs.
+pub struct MediaEditor<R: Runtime> {
+    app: AppHandle<R>,
+    handle: PluginHandle<R>,
+    scope: WriteScope,
+    cache_max_age_hours: u64,
+}
+
+/// What the native side sends: `event` is the part after `media-toolkit://`.
+#[derive(Deserialize)]
+struct RelayedEvent {
+    event: String,
+    payload: Value,
 }
 
 // initializes the Kotlin or Swift plugin classes
@@ -26,199 +36,130 @@ pub fn init<R: Runtime>(
     app: &AppHandle<R>,
     api: PluginApi<R, Option<Config>>,
 ) -> Result<MediaEditor<R>> {
-    let cache_max_age_hours = api
-        .config()
-        .as_ref()
-        .and_then(|c| c.cache_max_age_hours)
-        .unwrap_or(DEFAULT_CACHE_MAX_AGE_HOURS);
+    let config = api.config().clone().unwrap_or_default();
+    let scope = WriteScope::from_config(app, &config)?;
+
     #[cfg(target_os = "android")]
     let handle = api.register_android_plugin("com.media_editor", "MediaEditorPlugin")?;
     #[cfg(target_os = "ios")]
     let handle = api.register_ios_plugin(init_plugin_media_editor)?;
+
+    // Native events become app events, so listeners on either side of the
+    // bridge work exactly as they do on desktop.
+    let emitter = app.clone();
+    let relay = Channel::<Value>::new(move |body| {
+        let event = match &body {
+            InvokeResponseBody::Json(json) => serde_json::from_str::<RelayedEvent>(json),
+            InvokeResponseBody::Raw(bytes) => serde_json::from_slice(bytes),
+        };
+        match event {
+            Ok(RelayedEvent { event, payload }) => {
+                emitter.emit(&format!("media-toolkit://{event}"), payload)
+            }
+            Err(e) => {
+                log::warn!("ignoring a malformed event from the native plugin: {e}");
+                Ok(())
+            }
+        }
+    });
+    handle.run_mobile_plugin::<Value>("setupEventRelay", json!({ "channel": relay }))?;
+
     Ok(MediaEditor {
-        handle,
         app: app.clone(),
-        relay_channel: Mutex::new(None),
-        cache_max_age_hours,
+        handle,
+        scope,
+        cache_max_age_hours: config
+            .cache_max_age_hours
+            .unwrap_or(DEFAULT_CACHE_MAX_AGE_HOURS),
     })
 }
 
-/// Default retention window for `cleanupCache()`, overridable through
-/// `plugins.media-toolkit.cacheMaxAgeHours`.
-const DEFAULT_CACHE_MAX_AGE_HOURS: u64 = 24;
-
-/// Access to the media-editor APIs.
-pub struct MediaEditor<R: Runtime> {
-    handle: PluginHandle<R>,
-    app: AppHandle<R>,
-    /// Keeps the Channel alive so Kotlin/Swift can call send() at any point after
-    /// setup — dropping it would silence all events.
-    relay_channel: Mutex<Option<Channel<ProgressEvent>>>,
-    cache_max_age_hours: u64,
-}
-
 impl<R: Runtime> MediaEditor<R> {
-    /// Ensures the progress-event relay is registered exactly once. Safe to call
-    /// multiple times. Called automatically by trim/convert/extractAudio — users
-    /// do not need to call this manually.
-    pub fn ensure_relay_registered(&self) -> Result<()> {
-        if lock(&self.relay_channel, "event relay")?.is_some() {
-            return Ok(());
-        }
-        self.setup_event_relay(&self.app.clone())
+    fn call<T: DeserializeOwned>(&self, command: &str, args: impl Serialize) -> Result<T> {
+        Ok(self.handle.run_mobile_plugin(command, args)?)
     }
 
-    /// Sets up a persistent event relay: native code calls `channel.send(ProgressEvent)`,
-    /// Rust receives it and re-emits via `app.emit("media-toolkit://progress", payload)`
-    /// so that JS `listen("media-toolkit://progress", ...)` works on mobile exactly
-    /// like desktop.
-    pub fn setup_event_relay(&self, app: &AppHandle<R>) -> Result<()> {
-        if lock(&self.relay_channel, "event relay")?.is_some() {
-            return Ok(());
-        }
-
-        let app_handle = app.clone();
-        let channel = Channel::<ProgressEvent>::new(move |body| {
-            use tauri::ipc::InvokeResponseBody;
-            let payload: ProgressEvent = match body {
-                InvokeResponseBody::Json(json) => match serde_json::from_str(&json) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        log::warn!("Failed to parse progress relay event JSON: {e}");
-                        return Ok(());
-                    }
-                },
-                InvokeResponseBody::Raw(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        log::warn!("Failed to parse progress relay event bytes: {e}");
-                        return Ok(());
-                    }
-                },
-            };
-            let _ = app_handle.emit("media-toolkit://progress", &payload);
-            Ok(())
-        });
-
-        #[derive(serde::Serialize)]
-        struct RelayArgs<'a> {
-            channel: &'a Channel<ProgressEvent>,
-        }
-
-        self.handle
-            .run_mobile_plugin::<serde_json::Value>(
-                "setupEventRelay",
-                RelayArgs { channel: &channel },
-            )
-            .map_err(Error::from)?;
-
-        // Store AFTER the mobile plugin call succeeds so the Channel is kept alive
-        // for the lifetime of this MediaEditor instance.
-        *lock(&self.relay_channel, "event relay")? = Some(channel);
-
-        Ok(())
+    /// The native side receives exactly the path that passed `writeScope`.
+    fn output_path(&self, path: &str) -> Result<String> {
+        let path = mobile_output_path(path, &get_media_cache_dir(&self.app)?)?;
+        self.scope.check(&path)?;
+        Ok(path)
     }
 
     pub fn get_media_info(&self, path: &str) -> Result<MediaInfo> {
-        self.handle
-            .run_mobile_plugin("getMediaInfo", serde_json::json!({ "filePath": path }))
-            .map_err(Into::into)
+        self.call("getMediaInfo", json!({ "filePath": path }))
     }
 
-    pub fn trim(&self, config: TrimConfig) -> Result<OperationResult> {
-        self.ensure_relay_registered()?;
-        self.handle
-            .run_mobile_plugin("trim", config)
-            .map_err(Into::into)
+    pub fn trim(&self, mut config: TrimConfig) -> Result<OperationResult> {
+        config.output_path = self.output_path(&config.output_path)?;
+        self.call("trim", config)
     }
 
-    pub fn convert(&self, config: ConvertConfig) -> Result<OperationResult> {
-        self.ensure_relay_registered()?;
-        self.handle
-            .run_mobile_plugin("convert", config)
-            .map_err(Into::into)
+    pub fn convert(&self, mut config: ConvertConfig) -> Result<OperationResult> {
+        config.output_path = self.output_path(&config.output_path)?;
+        self.call("convert", config)
     }
 
-    pub fn extract_audio(&self, config: ExtractAudioConfig) -> Result<OperationResult> {
-        self.ensure_relay_registered()?;
-        self.handle
-            .run_mobile_plugin("extractAudio", config)
-            .map_err(Into::into)
+    pub fn extract_audio(&self, mut config: ExtractAudioConfig) -> Result<OperationResult> {
+        config.output_path = self.output_path(&config.output_path)?;
+        self.call("extractAudio", config)
     }
 
-    /// Native exports run to completion; AVAssetExportSession/MediaMuxer expose
-    /// no handle we keep across the bridge, so cancellation is desktop-only.
+    /// Aborts the export currently running, if any.
     pub fn cancel(&self) -> Result<()> {
-        Err(Error::NotImplemented)
+        self.call("cancel", ())
     }
 
+    /// Plays a file, replacing whatever was playing.
     pub fn play(&self, config: PlayConfig) -> Result<()> {
-        self.handle
-            .run_mobile_plugin("play", config)
-            .map_err(Into::into)
+        self.call("play", config)
     }
 
     pub fn pause(&self) -> Result<()> {
-        self.handle
-            .run_mobile_plugin("pause", serde_json::json!({}))
-            .map_err(Into::into)
+        self.call("pause", ())
     }
 
     pub fn resume(&self) -> Result<()> {
-        self.handle
-            .run_mobile_plugin("resume", serde_json::json!({}))
-            .map_err(Into::into)
+        self.call("resume", ())
     }
 
     pub fn stop(&self) -> Result<()> {
-        self.handle
-            .run_mobile_plugin("stop", serde_json::json!({}))
-            .map_err(Into::into)
+        self.call("stop", ())
     }
 
+    /// Moves to another position; a paused file stays paused.
     pub fn seek(&self, config: SeekConfig) -> Result<()> {
-        self.handle
-            .run_mobile_plugin("seek", config)
-            .map_err(Into::into)
+        self.call("seek", config)
     }
 
     pub fn get_playback_status(&self) -> Result<PlaybackStatus> {
-        self.handle
-            .run_mobile_plugin("getPlaybackStatus", serde_json::json!({}))
-            .map_err(Into::into)
+        self.call("getPlaybackStatus", ())
     }
 
+    /// Sets the volume of the current file and of the ones played next.
     pub fn set_volume(&self, volume: f32) -> Result<()> {
-        self.handle
-            .run_mobile_plugin("setVolume", serde_json::json!({ "volume": volume }))
-            .map_err(Into::into)
+        self.call("setVolume", json!({ "volume": volume }))
     }
 
+    /// Opens the system picker and copies the chosen file into the media cache.
     pub fn select_media_file(&self) -> Result<FileSelectionResult> {
-        self.handle
-            .run_mobile_plugin("selectMediaFile", serde_json::json!({}))
-            .map_err(Into::into)
+        let cache = get_media_cache_dir(&self.app)?;
+        self.call("selectMediaFile", json!({ "cacheDir": cache }))
     }
 
     pub fn check_permission(&self) -> Result<PermissionResponse> {
-        self.handle
-            .run_mobile_plugin("checkPermission", serde_json::json!({}))
-            .map_err(Into::into)
+        self.call("checkPermission", ())
     }
 
     pub fn request_permission(&self) -> Result<PermissionResponse> {
-        self.handle
-            .run_mobile_plugin("requestPermission", serde_json::json!({}))
-            .map_err(Into::into)
+        self.call("requestPermission", ())
     }
 
+    /// Deletes stale files from the plugin's media cache directory.
+    ///
+    /// The retention window defaults to 24h and is configurable through
+    /// `plugins.media-toolkit.cacheMaxAgeHours`.
     pub fn cleanup_cache(&self) -> Result<CleanupResult> {
-        self.handle
-            .run_mobile_plugin(
-                "cleanupCache",
-                serde_json::json!({ "maxAgeHours": self.cache_max_age_hours }),
-            )
-            .map_err(Into::into)
+        cleanup_old_cache(&self.app, self.cache_max_age_hours)
     }
 }
-

@@ -96,7 +96,9 @@ pub(crate) async fn set_volume<R: Runtime>(app: AppHandle<R>, volume: f32) -> Re
 }
 
 #[command]
-pub(crate) async fn select_media_file<R: Runtime>(app: AppHandle<R>) -> Result<FileSelectionResult> {
+pub(crate) async fn select_media_file<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<FileSelectionResult> {
     blocking(app, |m| m.select_media_file()).await
 }
 
@@ -106,23 +108,13 @@ pub(crate) async fn check_permission<R: Runtime>(app: AppHandle<R>) -> Result<Pe
 }
 
 #[command]
-pub(crate) async fn request_permission<R: Runtime>(app: AppHandle<R>) -> Result<PermissionResponse> {
+pub(crate) async fn request_permission<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<PermissionResponse> {
     blocking(app, |m| m.request_permission()).await
 }
 
 #[command]
 pub(crate) async fn cleanup_cache<R: Runtime>(app: AppHandle<R>) -> Result<CleanupResult> {
     blocking(app, |m| m.cleanup_cache()).await
-}
-
-#[command]
-pub(crate) async fn register_listener<R: Runtime>(app: AppHandle<R>) -> Result<()> {
-    #[cfg(not(mobile))]
-    let _ = app;
-    #[cfg(mobile)]
-    {
-        let app_clone = app.clone();
-        app.media_toolkit().setup_event_relay(&app_clone)?;
-    }
-    Ok(())
 }

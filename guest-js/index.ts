@@ -24,23 +24,27 @@ export type OutputFormat =
   | "flac";
 
 /**
- * Audio quality preset. The bitrates below are what the plugin actually passes
- * to the encoder.
- * - low: 96 kbps - smallest file size
- * - medium: 192 kbps - balanced quality/size (default)
- * - high: 320 kbps - high quality
- * - lossless: no bitrate is pinned; the encoder's own default is used
- *   (meaningful for WAV/FLAC, and for AAC/Opus targets that prefer VBR)
+ * Audio quality preset, used when the sound is re-encoded. FLAC, WAV, AIFF and
+ * CAF are lossless and ignore it, and so does every mobile export.
+ * - low: 96 kbps
+ * - medium: 192 kbps (default)
+ * - high: 320 kbps, or 256 kbps for Opus (OGG and WebM)
+ * - lossless: the best the target format offers; MP3, AAC and Opus remain
+ *   lossy, so pick FLAC or WAV to lose nothing
  */
 export type AudioQuality = "low" | "medium" | "high" | "lossless";
 
 /**
- * Video quality preset. On desktop these map to x264 CRF values (lower is
- * better quality); resolution is never changed.
- * - low: CRF 28, `fast` preset - smallest file size
- * - medium: CRF 23, `medium` preset - balanced quality/size (default)
- * - high: CRF 18, `slow` preset - high quality
- * - original: copy the video stream without re-encoding
+ * Video quality preset, used when the picture is re-encoded.
+ *
+ * Desktop encodes at constant quality and never changes the resolution: H.264
+ * at CRF 28 / 23 / 18 for MP4, VP9 at CRF 40 / 32 / 24 for WebM. iOS uses the
+ * system's export presets, which do scale `low` and `medium` down. Android
+ * never re-encodes.
+ * - low: smallest file
+ * - medium: balanced (default)
+ * - high: largest file
+ * - original: the video stream is copied without re-encoding
  */
 export type VideoQuality = "low" | "medium" | "high" | "original";
 
@@ -56,15 +60,15 @@ export interface MediaInfo {
   durationMs: number;
   /** File size in bytes */
   fileSize: number;
-  /** File format/extension */
+  /** Container, by its usual extension (e.g., "mp4", "mp3") */
   format: string;
   /** Whether file contains audio stream */
   hasAudio: boolean;
   /** Whether file contains video stream */
   hasVideo: boolean;
-  /** Audio codec name (e.g., "aac", "mp3") */
+  /** Audio codec, by its ffmpeg name on every platform (e.g., "aac", "mp3") */
   audioCodec?: string;
-  /** Video codec name (e.g., "h264", "vp9") */
+  /** Video codec, by its ffmpeg name on every platform (e.g., "h264", "vp9") */
   videoCodec?: string;
   /** Audio sample rate in Hz */
   sampleRate?: number;
@@ -72,9 +76,9 @@ export interface MediaInfo {
   channels?: number;
   /** Audio bitrate in bits/second */
   audioBitrate?: number;
-  /** Video width in pixels */
+  /** Video width in pixels, as stored: rotation is not applied */
   width?: number;
-  /** Video height in pixels */
+  /** Video height in pixels, as stored: rotation is not applied */
   height?: number;
   /** Video frame rate in fps */
   frameRate?: number;
@@ -88,19 +92,25 @@ export interface MediaInfo {
 export interface TrimConfig {
   /** Path to input file */
   inputPath: string;
-  /** Path for output file (without extension) */
+  /**
+   * Where to write; the format's extension is added unless already there. On
+   * mobile, a relative path ends up in the media cache.
+   */
   outputPath: string;
   /** Start time in milliseconds */
   startMs: number;
   /** End time in milliseconds */
   endMs: number;
-  /** Output format (defaults to input format) */
+  /** Output format (defaults to the input's) */
   format?: OutputFormat;
   /** Audio quality preset */
   audioQuality?: AudioQuality;
   /** Video quality preset */
   videoQuality?: VideoQuality;
-  /** Try to preserve original quality (stream copy) */
+  /**
+   * Copy the streams instead of re-encoding them: fast and lossless. A copied
+   * video starts at the keyframe before `startMs`.
+   */
   preserveQuality?: boolean;
 }
 
@@ -110,7 +120,10 @@ export interface TrimConfig {
 export interface ConvertConfig {
   /** Path to input file */
   inputPath: string;
-  /** Path for output file (without extension) */
+  /**
+   * Where to write; the format's extension is added unless already there. On
+   * mobile, a relative path ends up in the media cache.
+   */
   outputPath: string;
   /** Target output format */
   format: OutputFormat;
@@ -126,7 +139,10 @@ export interface ConvertConfig {
 export interface ExtractAudioConfig {
   /** Path to input video file */
   inputPath: string;
-  /** Path for output audio file (without extension) */
+  /**
+   * Where to write; the format's extension is added unless already there. On
+   * mobile, a relative path ends up in the media cache.
+   */
   outputPath: string;
   /** Output audio format */
   format: OutputFormat;
@@ -142,7 +158,7 @@ export interface PlayConfig {
   filePath: string;
   /** Position to start playing from, in milliseconds. Defaults to 0. */
   startMs?: number;
-  /** Volume level (0.0 to 1.0) */
+  /** Volume level (0.0 to 1.0). Defaults to the last one used. */
   volume?: number;
   /** Repeat the file until `stop()` is called. Defaults to false. */
   loopPlayback?: boolean;
@@ -168,7 +184,7 @@ export interface OperationResult {
   durationMs: number;
   /** Size of output file in bytes */
   fileSize: number;
-  /** Warning message (e.g., iOS format conversion notice) */
+  /** Set when the output is not quite what was asked for, saying how. */
   warning?: string;
 }
 
@@ -191,12 +207,12 @@ export interface PlaybackStatus {
 }
 
 /**
- * Result of file selection (Android only)
+ * Result of file selection (iOS and Android)
  */
 export interface FileSelectionResult {
   /** Whether file selection succeeded */
   success: boolean;
-  /** Path to the selected file (already copied to cache) */
+  /** Path of the app's own copy of the selected file, in the media cache */
   filePath: string;
 }
 
@@ -219,10 +235,7 @@ export interface ProgressEvent {
   /** Progress percentage (0-100) */
   progress: number;
   /**
-   * Estimated time remaining in milliseconds.
-   *
-   * Desktop derives this from ffmpeg's own throughput reading. The mobile
-   * encoders expose no comparable figure, so it is `undefined` there.
+   * Estimated time remaining in milliseconds. Desktop only.
    */
   estimatedTimeMs?: number;
 }
@@ -231,7 +244,7 @@ export interface ProgressEvent {
  * Emitted when playback finishes on its own (not when you call `stop()`).
  */
 export interface PlaybackEndedEvent {
-  /** The file that just finished playing, if it was still tracked. */
+  /** The file that just finished playing. */
   filePath?: string;
 }
 
@@ -307,8 +320,12 @@ export function isMediaToolkitError(error: unknown): error is MediaToolkitError 
 // ============ Functions ============
 
 /**
- * Select a media file (Android only - better than Tauri dialog plugin)
- * Opens native file picker and returns file path directly (copied to cache)
+ * Open the system's file picker and copy the chosen file into the media cache,
+ * where every other function can read it.
+ *
+ * iOS and Android only: use `@tauri-apps/plugin-dialog` on desktop, where this
+ * rejects with `NOT_IMPLEMENTED`. Rejects with `CANCELLED` when the user closes
+ * the picker.
  *
  * @returns Promise with file selection result
  *
@@ -329,7 +346,7 @@ export async function selectMediaFile(): Promise<FileSelectionResult> {
 /**
  * Get detailed information about a media file
  *
- * @param filePath - Full path to the media file
+ * @param path - Full path to the media file
  * @returns Promise with media information
  *
  * @example
@@ -349,6 +366,10 @@ export async function getMediaInfo(path: string): Promise<MediaInfo> {
 
 /**
  * Trim a media file to a specific time range
+ *
+ * Only one trim, conversion or extraction runs at a time: starting another one
+ * rejects with `EXPORT_FAILED`. An output file that already exists, which may
+ * be the input itself, is replaced only once the operation has succeeded.
  *
  * @param config - Trim configuration
  * @returns Promise with operation result
@@ -426,7 +447,8 @@ export async function extractAudio(
 }
 
 /**
- * Start playing a media file
+ * Start playing a media file, replacing whatever was playing. Video opens in a
+ * player of its own: a window on desktop, full screen on mobile.
  *
  * @param config - Play configuration
  *
@@ -489,7 +511,7 @@ export async function stop(): Promise<void> {
 }
 
 /**
- * Seek to a specific position in the media
+ * Seek to a specific position in the media. Paused media stays paused.
  *
  * @param config - Seek configuration
  *
@@ -530,7 +552,7 @@ export async function getPlaybackStatus(): Promise<PlaybackStatus> {
 }
 
 /**
- * Set playback volume
+ * Set the volume of the current file and of the ones played next
  *
  * @param volume - Volume level (0.0 = silent, 1.0 = max)
  *
@@ -548,7 +570,8 @@ export async function setVolume(volume: number): Promise<void> {
 }
 
 /**
- * Check if media permission is granted
+ * Check for access to the device's media library, which only Android asks for.
+ * Files chosen through `selectMediaFile()` do not need it.
  *
  * @returns Promise with permission status
  *
@@ -596,7 +619,7 @@ export async function requestPermission(): Promise<PermissionResponse> {
 }
 
 /**
- * Clean up cached media files to free storage space
+ * Delete the files in the media cache older than `cacheMaxAgeHours`
  *
  * @returns Promise with cleanup result
  *
@@ -615,10 +638,8 @@ export async function cleanupCache(): Promise<CleanupResult> {
 /**
  * Abort the trim, convert or extractAudio currently running.
  *
- * Desktop only: the iOS and Android encoders complete the export they were
- * given, so this rejects with `NOT_IMPLEMENTED` there. The cancelled
- * operation's own promise rejects with code `CANCELLED`, and its partial
- * output file is deleted.
+ * The cancelled operation's own promise rejects with code `CANCELLED`, and its
+ * partial output is deleted.
  *
  * @example
  * ```typescript
@@ -637,20 +658,6 @@ export async function cleanupCache(): Promise<CleanupResult> {
  */
 export async function cancel(): Promise<void> {
   return await invoke<void>("plugin:media-toolkit|cancel", {});
-}
-
-// Singleton promise: ensures register_listener is only invoked once per page load.
-// On mobile this sets up the native -> Rust -> JS event relay channel.
-// On desktop it is a no-op (desktop emits the event directly).
-let _relayRegistered: Promise<void> | null = null;
-function ensureRelayRegistered(): Promise<void> {
-  if (!_relayRegistered) {
-    _relayRegistered = invoke<void>("plugin:media-toolkit|register_listener").catch((e) => {
-      _relayRegistered = null; // allow retry on next call
-      throw e;
-    });
-  }
-  return _relayRegistered;
 }
 
 /**
@@ -679,15 +686,14 @@ function ensureRelayRegistered(): Promise<void> {
 export async function onProgress(
   handler: (event: ProgressEvent) => void
 ): Promise<UnlistenFn> {
-  await ensureRelayRegistered();
   return listen<ProgressEvent>("media-toolkit://progress", (e) => handler(e.payload));
 }
 
 /**
  * Listen for playback finishing on its own.
  *
- * Fires when the file plays through to the end — not when you call `stop()`.
- * Without this you have to poll `getPlaybackStatus()` on a timer to notice.
+ * Fires when the file plays through to the end or the user closes the video
+ * player, not when you call `stop()` or play something else.
  *
  * @param handler - Function called when playback ends
  * @returns Promise that resolves to an unlisten function
@@ -704,7 +710,6 @@ export async function onProgress(
 export async function onPlaybackEnded(
   handler: (event: PlaybackEndedEvent) => void
 ): Promise<UnlistenFn> {
-  await ensureRelayRegistered();
   return listen<PlaybackEndedEvent>(
     "media-toolkit://playback-ended",
     (e) => handler(e.payload)
