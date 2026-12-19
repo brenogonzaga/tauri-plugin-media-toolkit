@@ -2,7 +2,7 @@
 // See: https://github.com/tauri-apps/plugins-workspace/tree/v2/plugins/sql
 
 use std::fs::{create_dir_all, read_dir, remove_file};
-#[cfg(any(mobile, test))]
+#[cfg(any(mobile, all(test, unix)))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -85,7 +85,7 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
 /// The plain path behind an `outputPath` given on mobile, where save dialogs
 /// hand out URLs and a relative path has nothing sensible to be relative to
 /// but `base`.
-#[cfg(any(mobile, test))]
+#[cfg(any(mobile, all(test, unix)))]
 pub(crate) fn mobile_output_path(path: &str, base: &Path) -> Result<String, Error> {
     let invalid = |why| Err(Error::InvalidPath(format!("outputPath '{path}' {why}")));
     if path.is_empty() || path.ends_with('/') {
@@ -138,6 +138,7 @@ mod tests {
     use tauri::test::{mock_builder, mock_context, noop_assets};
 
     #[test]
+    #[cfg(unix)]
     fn mobile_outputs_become_plain_absolute_paths() {
         let resolve = |path| mobile_output_path(path, Path::new("/cache"));
         assert_eq!(resolve("/a/take 1%20.mp4").unwrap(), "/a/take 1%20.mp4");
