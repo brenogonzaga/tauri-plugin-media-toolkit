@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-media-toolkit"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Affex Team"]
 description = "Comprehensive media toolkit for Tauri: edit, play, convert audio/video files"
 edition = "2021"

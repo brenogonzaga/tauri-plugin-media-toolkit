@@ -1,6 +1,6 @@
 {
     "name": "tauri-plugin-media-toolkit-api",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "author": "Affex Team",
     "description": "Comprehensive media toolkit API for Tauri: edit, play, convert audio/video files",
     "license": "MIT",
