@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Desktop: the duration of raw `.aac` files was a guess** from the bitrate, far too short for recordings with silence in them. `trim()` refused valid ranges because of it.
+- **Windows: pausing, stopping and cancelling did nothing** when ffmpeg came from Chocolatey or Scoop. They only ended the launcher these put on the `PATH`, not the tool itself.
 
 ## [0.2.0] - 2026-12-18
 

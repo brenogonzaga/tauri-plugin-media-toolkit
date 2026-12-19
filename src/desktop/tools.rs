@@ -1,7 +1,7 @@
 //! Launching the ffmpeg command-line tools and making sense of their failures.
 
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use crate::error::Error;
 
@@ -31,6 +31,19 @@ pub(super) fn command(program: &str) -> Command {
     }
 
     command
+}
+
+/// Ends a process started from a [`command`].
+pub(super) fn kill(child: &mut Child) -> io::Result<()> {
+    // Chocolatey and Scoop put a launcher on the PATH that runs the real tool,
+    // which would go on playing or encoding without it.
+    #[cfg(windows)]
+    let _ = command("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    child.kill()
 }
 
 /// Explains why a tool could not be started at all.

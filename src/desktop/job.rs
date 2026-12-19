@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use super::lock;
-use super::tools::{classify_failure, launch_error};
+use super::tools::{classify_failure, kill, launch_error};
 use crate::error::{Error, Result};
 
 /// The slot the running operation occupies, so `cancel()` has something to stop.
@@ -44,7 +44,7 @@ impl Jobs {
         }
         state.cancelled = true;
         if let Some(child) = state.child.as_mut() {
-            child.kill()?;
+            kill(child)?;
         }
         Ok(())
     }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::lock;
-use super::tools::{command, launch_error};
+use super::tools::{command, kill, launch_error};
 use crate::error::{Error, Result};
 use crate::models::{MediaInfo, PlaybackStatus};
 
@@ -220,7 +220,7 @@ impl Player {
 impl State {
     fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
+            let _ = kill(&mut child);
             let _ = child.wait();
         }
     }
