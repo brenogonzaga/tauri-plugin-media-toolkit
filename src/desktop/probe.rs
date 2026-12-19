@@ -22,9 +22,29 @@ pub(super) fn media_info(path: &str) -> Result<MediaInfo> {
         )));
     }
 
-    let report = serde_json::from_slice(&output.stdout)
+    let report: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| Error::FFmpegError(format!("unreadable ffprobe report: {e}")))?;
-    Ok(parse(path, file_size, &report))
+    let mut info = parse(path, file_size, &report);
+    if report["format"]["format_name"] == "aac" {
+        info.duration_ms = raw_aac_duration_ms(path).unwrap_or(info.duration_ms);
+    }
+    Ok(info)
+}
+
+/// A raw AAC file does not say how long it is, so ffprobe guesses it from the
+/// bitrate at the start: a minute that is mostly silent can come out as 20
+/// seconds. The end of its last packet is exact.
+fn raw_aac_duration_ms(path: &str) -> Option<u64> {
+    let output = command("ffprobe")
+        .args(["-v", "quiet", "-select_streams", "a:0"])
+        .args(["-show_entries", "packet=pts_time,duration_time"])
+        .args(["-of", "csv=p=0", "-i", path])
+        .output()
+        .ok()?;
+    let packets = String::from_utf8(output.stdout).ok()?;
+    let (start, duration) = packets.trim_end().lines().last()?.split_once(',')?;
+    let seconds = start.parse::<f64>().ok()? + duration.trim().parse::<f64>().ok()?;
+    Some((seconds * 1000.0).round() as u64)
 }
 
 fn parse(path: &str, file_size: u64, report: &Value) -> MediaInfo {

@@ -1,5 +1,6 @@
 # Tauri Plugin Media Toolkit
 
+[![CI](https://img.shields.io/github/actions/workflow/status/brenogonzaga/tauri-plugin-media-toolkit/ci.yml?branch=main&style=flat-square&logo=github&label=CI)](https://github.com/brenogonzaga/tauri-plugin-media-toolkit/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/tauri-plugin-media-toolkit?style=flat-square&color=blue&logo=rust)](https://crates.io/crates/tauri-plugin-media-toolkit)
 [![npm](https://img.shields.io/npm/v/tauri-plugin-media-toolkit-api?style=flat-square&color=red&logo=npm)](https://www.npmjs.com/package/tauri-plugin-media-toolkit-api)
 [![Documentation](https://img.shields.io/docsrs/tauri-plugin-media-toolkit?style=flat-square&logo=docs.rs)](https://docs.rs/tauri-plugin-media-toolkit)

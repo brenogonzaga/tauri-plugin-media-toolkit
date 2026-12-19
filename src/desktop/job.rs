@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use super::lock;
-use super::tools::{classify_failure, launch_error};
+use super::tools::{classify_failure, kill, launch_error};
 use crate::error::{Error, Result};
 
 /// The slot the running operation occupies, so `cancel()` has something to stop.
@@ -44,7 +44,7 @@ impl Jobs {
         }
         state.cancelled = true;
         if let Some(child) = state.child.as_mut() {
-            child.kill()?;
+            kill(child)?;
         }
         Ok(())
     }
@@ -140,8 +140,9 @@ impl Progress {
         match key {
             "out_time_us" => {
                 // Negative, or "N/A", until the first frame is out.
+                // It can also step back a little, when there is more than one stream.
                 if let Ok(us) = value.trim().parse::<u64>() {
-                    self.done_ms = us / 1000;
+                    self.done_ms = self.done_ms.max(us / 1000);
                 }
                 None
             }
@@ -251,6 +252,8 @@ mod tests {
         assert_eq!(progress.read("out_time_us=10000000"), None);
         assert_eq!(progress.read("speed=2.0x"), None);
         assert_eq!(progress.read("progress=continue"), Some((50, Some(5_000))));
+        assert_eq!(progress.read("progress=continue"), None);
+        progress.read("out_time_us=9000000");
         assert_eq!(progress.read("progress=continue"), None);
         // A real 20 s file ends at 19.93 s.
         progress.read("out_time_us=19933333");

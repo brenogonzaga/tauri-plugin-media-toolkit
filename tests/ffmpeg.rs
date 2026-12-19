@@ -195,6 +195,23 @@ fn every_audio_format_is_written_at_every_quality() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
+fn raw_aac_is_as_long_as_its_sound() {
+    let bench = Bench::new("raw-aac");
+    // Silence takes next to no space, which misleads a guess from the bitrate.
+    let source = bench.make(
+        "quiet.aac",
+        "-f lavfi -i sine=440:duration=2,apad=whole_dur=8 -b:a 192k",
+    );
+    let info = bench.media().get_media_info(&source).unwrap();
+    assert!(near(info.duration_ms, 8_000, 100), "{info:?}");
+
+    let end = trim(&source, &bench.path("end"), 6_000, 7_500, true);
+    let result = bench.media().trim(end).unwrap();
+    assert!(near(result.duration_ms, 1_500, 100), "{result:?}");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
 fn videos_convert_between_containers() {
     let bench = Bench::new("video");
     let mp4 = bench.clip("clip.mp4", 2, "320x240");
